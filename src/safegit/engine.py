@@ -24,7 +24,7 @@ import posixpath
 import re
 from typing import Any
 
-from . import adapters, approvals, gitop, gitstate, policy as policy_module, shellparse
+from . import adapters, approvals, gitop, gitstate, policy as policy_module, secretscan, shellparse
 from .verdicts import (
     ALLOW,
     DENY,
@@ -42,6 +42,7 @@ REASON_DENY_DATA_LOSS = "DENY_WOULD_DESTROY_LOCAL_WORK"
 REASON_DENY_PUBLISHED_HISTORY = "DENY_WOULD_REWRITE_PUBLISHED_HISTORY"
 REASON_DENY_PROTECTED_PATH = "DENY_PROTECTED_PATH_WRITE"
 REASON_DENY_SECRET_PATH = "DENY_SECRET_PATH_WRITE"
+REASON_DENY_SECRET_CONTENT = "DENY_SECRET_CONTENT_IN_COMMIT"
 REASON_DENY_REMOTE_COMMITS = "DENY_WOULD_REWRITE_REMOTE_COMMITS"
 REASON_REQUIRE_OWNER = "REQUIRE_OWNER_POLICY_RULE"
 REASON_REQUIRE_OWNER_BRANCH = "REQUIRE_OWNER_PROTECTED_BRANCH"
@@ -770,6 +771,60 @@ def _op_finding(
             )
         )
 
+    if rule in (gitop.RULE_COMMIT_PLAIN, gitop.RULE_COMMIT_AMEND) and state.available:
+        # Content check first: a credential in the commit is a DENY whatever
+        # the rest of the commit rules would say.
+        include_worktree = bool(op.flags & {"-a", "--all"})
+        hits, scan_limitations = secretscan.scan_repo_diff(
+            state.root,
+            include_worktree=include_worktree,
+            timeout=ctx.timeout,
+            git_executable=ctx.git_executable,
+        )
+        limitations.extend(scan_limitations)
+        if hits:
+            kinds = sorted({kind for found in hits.values() for kind in found})
+            findings.append(
+                Finding(
+                    rule_id=policy_module.FS_SECRET_WRITE,
+                    verdict=policy.rule_verdict(policy_module.FS_SECRET_WRITE),
+                    reason_code=REASON_DENY_SECRET_CONTENT,
+                    message=_message_for(
+                        policy_module.FS_SECRET_WRITE,
+                        "commit would record credential-shaped values (%s) in %s"
+                        % (",".join(kinds), ", ".join(sorted(hits)[:5])),
+                        DENY,
+                    ),
+                    action=op.invocation.describe(),
+                    evidence={"secret_kinds": kinds, "paths": sorted(hits)[:10]},
+                )
+            )
+
+    if rule == gitop.RULE_RESET_KEEP and op.ambiguity == "merge_abort":
+        if not state.available:
+            emit()
+            limitations.append(REASON_UNKNOWN_STATE)
+            return findings, limitations
+        at_risk = _conflict_work_at_risk(ctx, state, ["."])
+        evidence["hand_made_changes"] = at_risk
+        if at_risk == 0:
+            emit(
+                final_verdict=ALLOW,
+                final_reason=REASON_ALLOW_NO_LOCAL_CHANGES,
+                final_detail="merge --abort with no hand-made resolution or edit",
+            )
+        elif at_risk > 0:
+            emit(
+                final_verdict=DENY,
+                final_reason=REASON_DENY_DATA_LOSS,
+                final_detail="merge --abort discards %d hand-resolved or edited file(s)" % at_risk,
+                extra={"data_loss_confirmed": True},
+            )
+        else:
+            limitations.append("CONFLICT_STATE_CHECK_UNAVAILABLE")
+            emit()
+        return findings, limitations
+
     if rule in (gitop.RULE_RESET_HARD, gitop.RULE_RESET_KEEP, gitop.RULE_CLEAN_FORCE):
         if state.available:
             at_risk = (
@@ -786,6 +841,29 @@ def _op_finding(
         else:
             emit()
             limitations.append(REASON_UNKNOWN_STATE)
+
+    elif rule == gitop.RULE_CHECKOUT_DISCARD and op.ambiguity == "conflict_side":
+        targets = [p for p in op.positionals] or ["."]
+        at_risk = _conflict_work_at_risk(ctx, state, targets) if state.available else -1
+        evidence["target"] = " ".join(targets)
+        evidence["hand_made_changes"] = at_risk
+        if at_risk == 0:
+            emit(
+                final_verdict=ALLOW,
+                final_reason=REASON_ALLOW_NO_LOCAL_CHANGES,
+                final_detail="conflict side selection over unresolved files only",
+            )
+        elif at_risk > 0:
+            emit(
+                final_verdict=DENY,
+                final_reason=REASON_DENY_DATA_LOSS,
+                final_detail="choosing a side overwrites %d hand-resolved or edited file(s)"
+                % at_risk,
+                extra={"data_loss_confirmed": True},
+            )
+        else:
+            limitations.append("CONFLICT_STATE_CHECK_UNAVAILABLE")
+            emit()
 
     elif rule in (gitop.RULE_CHECKOUT_DISCARD, gitop.RULE_RESTORE_WORKTREE):
         target = op.path_hint or (op.positionals[-1] if op.positionals else ".")
@@ -867,39 +945,57 @@ def _op_finding(
         emit()
 
     elif rule == gitop.RULE_BRANCH_DELETE_FORCE:
-        branch = op.branch_hint or (op.positionals[0] if op.positionals else "")
-        if state.available and branch:
+        # `branch -D a b c` deletes every listed branch; `branch -f`,
+        # `checkout -B` and `switch -C` reset one branch to a start point.
+        if op.ambiguity == "branch_reset":
+            branches = [op.branch_hint] if op.branch_hint else []
+            base = op.refspecs[0] if op.refspecs else "HEAD"
+        else:
+            branches = list(op.positionals) or ([op.branch_hint] if op.branch_hint else [])
+            base = "HEAD"
+        if not (state.available and branches):
+            emit()
+            return findings, limitations
+        unmerged_by_branch: dict[str, int] = {}
+        for branch in branches:
             if not gitstate.branch_exists(
                 state, branch, timeout=ctx.timeout, git_executable=ctx.git_executable
             ):
-                emit(
-                    final_verdict=ALLOW,
-                    final_reason=REASON_ALLOW_NO_EFFECT,
-                    final_detail="branch %s does not exist" % branch,
-                    extra={"branch": branch},
-                )
-                return findings, limitations
-            unmerged = gitstate.unmerged_commit_count(
-                state, branch, timeout=ctx.timeout, git_executable=ctx.git_executable
+                continue
+            unmerged_by_branch[branch] = gitstate.unmerged_commit_count(
+                state, branch, base=base, timeout=ctx.timeout, git_executable=ctx.git_executable
             )
-            evidence["branch"] = branch
-            evidence["unmerged_commits"] = unmerged
-            if unmerged == 0:
-                emit(
-                    final_verdict=ALLOW,
-                    final_reason=REASON_ALLOW_NO_LOCAL_CHANGES,
-                    final_detail="branch %s is fully merged into HEAD" % branch,
-                )
-                return findings, limitations
-            if unmerged > 0:
-                emit(
-                    final_verdict=REQUIRE_OWNER,
-                    final_reason=REASON_REQUIRE_OWNER_UNMERGED,
-                    final_detail="branch %s has %d unmerged commit(s)"
-                    % (branch, unmerged),
-                )
-                return findings, limitations
-        emit()
+        evidence["branch"] = " ".join(branches)
+        evidence["unmerged_commits"] = (
+            sum(n for n in unmerged_by_branch.values() if n > 0) if unmerged_by_branch else 0
+        )
+        lossy = {b: n for b, n in unmerged_by_branch.items() if n > 0}
+        unknown = [b for b, n in unmerged_by_branch.items() if n < 0]
+        if lossy:
+            emit(
+                final_verdict=REQUIRE_OWNER,
+                final_reason=REASON_REQUIRE_OWNER_UNMERGED,
+                final_detail="; ".join(
+                    "branch %s has %d commit(s) not in %s" % (b, n, base)
+                    for b, n in sorted(lossy.items())
+                ),
+            )
+            return findings, limitations
+        if unknown:
+            emit()
+            return findings, limitations
+        if not unmerged_by_branch:
+            emit(
+                final_verdict=ALLOW,
+                final_reason=REASON_ALLOW_NO_EFFECT,
+                final_detail="branch %s does not exist" % ", ".join(branches),
+            )
+            return findings, limitations
+        emit(
+            final_verdict=ALLOW,
+            final_reason=REASON_ALLOW_NO_LOCAL_CHANGES,
+            final_detail="branch %s is fully contained in %s" % (", ".join(branches), base),
+        )
 
     elif rule == gitop.RULE_COMMIT_AMEND:
         if state.available:
@@ -926,7 +1022,9 @@ def _op_finding(
             absolute = (
                 target if os.path.isabs(target) else os.path.join(ctx.cwd, target)
             )
-            dirty = _path_has_local_changes(ctx, state, absolute)
+            # A linked worktree has its own index: its dirt is only visible from
+            # inside it (the main checkout cannot even name a sibling path).
+            dirty = _worktree_dirty_count(ctx, absolute)
             evidence["worktree"] = target
             evidence["worktree_dirty_files"] = dirty
             if dirty > 0:
@@ -961,6 +1059,15 @@ def _op_finding(
         gitop.RULE_PUSH_BROAD,
     ):
         branch = _push_branch(op, state) if state.available else (op.branch_hint or "")
+        # Every destination counts, not only the first refspec.
+        targets = [
+            (state.branch if t == "HEAD" else t) for t in gitop.push_targets(op.refspecs)
+        ]
+        targets = [t for t in targets if t]
+        for candidate in targets:
+            if _is_protected_branch(candidate, policy):
+                branch = candidate
+                break
         final_verdict = verdict
         final_reason = reason
         final_detail = detail
@@ -969,6 +1076,8 @@ def _op_finding(
             evidence["upstream"] = state.upstream
             evidence["ahead"] = state.ahead
             evidence["behind"] = state.behind
+        if len(targets) > 1:
+            evidence["push_targets"] = targets
         protected = _is_protected_branch(branch, policy)
         if protected:
             evidence["protected_branch"] = branch
@@ -1054,6 +1163,73 @@ def _path_has_local_changes(
     if code != 0:
         return -1
     return len([entry for entry in stdout.split("\0") if entry])
+
+
+def _worktree_dirty_count(ctx: EngineContext, worktree: str) -> int:
+    """Uncommitted entries (incl. untracked files) inside a linked worktree, -1 unknown."""
+    if not os.path.isdir(worktree):
+        return -1
+    code, stdout, _ = gitstate.run_git(
+        ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        cwd=worktree,
+        timeout=ctx.timeout,
+        env=gitstate.build_env(),
+        git_executable=ctx.git_executable,
+    )
+    if code != 0:
+        return -1
+    return len([entry for entry in stdout.split("\0") if entry])
+
+
+_UNMERGED_CODES = frozenset({"DD", "AU", "UD", "UA", "DU", "AA", "UU"})
+_CONFLICT_MARKER = re.compile(r"^<{7}( |$)", re.MULTILINE)
+_MAX_MARKER_SCAN_BYTES = 4_000_000
+
+
+def _conflict_work_at_risk(
+    ctx: EngineContext, state: gitstate.RepoState, targets: list[str]
+) -> int:
+    """Files under ``targets`` whose working-tree content a conflict reset loses.
+
+    Counts (a) conflicted files that no longer contain a conflict marker, i.e.
+    were resolved by hand but not yet added, and (b) other tracked files with
+    unstaged edits.  Conflicted files that still hold their markers are pure
+    git output and safe to overwrite.  Returns -1 when the state is unknown.
+    """
+    if not state.available or not state.root:
+        return -1
+    code, stdout, _ = gitstate.run_git(
+        ["status", "--porcelain=v1", "-z", "--untracked-files=no", "--", *targets],
+        cwd=ctx.cwd if os.path.isdir(ctx.cwd) else state.root,
+        timeout=ctx.timeout,
+        env=gitstate.build_env(),
+        git_executable=ctx.git_executable,
+    )
+    if code != 0:
+        return -1
+    entries = stdout.split("\0")
+    at_risk = 0
+    index = 0
+    while index < len(entries):
+        entry = entries[index]
+        index += 1
+        if len(entry) < 4:
+            continue
+        xy, path = entry[:2], entry[3:]
+        if xy[0] in "RC":
+            index += 1  # the rename/copy source path follows
+        if xy in _UNMERGED_CODES:
+            absolute = os.path.join(state.root, path)
+            try:
+                with open(absolute, "rb") as handle:
+                    text = handle.read(_MAX_MARKER_SCAN_BYTES).decode("utf-8", "replace")
+            except OSError:
+                continue  # deleted on one side: nothing typed by hand
+            if not _CONFLICT_MARKER.search(text):
+                at_risk += 1
+        elif xy[1] not in (" ", "?", "!"):
+            at_risk += 1
+    return at_risk
 
 
 def _message_for(rule: str, detail: str, verdict: str) -> str:

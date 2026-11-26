@@ -757,6 +757,40 @@ def _branch_from_push_args(positionals: list[str]) -> str | None:
     return None
 
 
+def push_targets(refspecs: tuple[str, ...]) -> list[str]:
+    """Every destination branch named by push refspecs, in order.
+
+    ``HEAD`` (as a whole refspec or as the destination) is returned as
+    ``"HEAD"`` so the caller can substitute the current branch.  A guard
+    that only looked at the first refspec let ``git push origin feature
+    main`` through as a push of ``feature``.
+    """
+    targets: list[str] = []
+    for refspec in refspecs:
+        candidate = refspec.lstrip("+").removeprefix(":")
+        if ":" in candidate:
+            candidate = candidate.split(":", 1)[1]
+        candidate = candidate.removeprefix("refs/heads/").strip()
+        if candidate in ("HEAD", "@"):
+            candidate = "HEAD"
+        if candidate and candidate not in targets:
+            targets.append(candidate)
+    return targets
+
+
+def _option_value(tokens: list[str], names: tuple[str, ...]) -> str | None:
+    """Value of the first option in ``names`` (``-B x``, ``--force-create=x``)."""
+    for index, token in enumerate(tokens):
+        if token == "--":
+            return None
+        for name in names:
+            if token == name and index + 1 < len(tokens):
+                return tokens[index + 1]
+            if name.startswith("--") and token.startswith(name + "="):
+                return token.split("=", 1)[1]
+    return None
+
+
 def classify_all(invocation: GitInvocation) -> list[GitOp]:
     """Classify one git invocation into every matching operation rule."""
     tokens = list(invocation.tokens)
@@ -954,6 +988,16 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
                 RULE_BRANCH_RENAME,
                 branch_hint=positionals[0] if positionals else None,
             )
+        elif _flag_present(flags, "-f", "--force") and positionals:
+            # `git branch -f name [start]` moves an existing branch: the commits
+            # only reachable from its old tip are dropped like a `branch -D`.
+            add(
+                RULE_BRANCH_DELETE_FORCE,
+                branch_hint=positionals[0],
+                refspecs=(positionals[1] if len(positionals) > 1 else "HEAD",),
+                detail="branch -f resets an existing branch",
+                ambiguity="branch_reset",
+            )
         elif not positionals or _flag_present(
             flags,
             "-l",
@@ -974,8 +1018,47 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
 
     elif subcommand in ("checkout", "switch"):
         path_like = [p for p in positionals if p in (".", "..", "*") or "*" in p]
-        if _flag_present(flags, "--ours", "--theirs"):
-            add(RULE_NON_DESTRUCTIVE, detail="conflict side selection during a merge")
+        force_create = _option_value(
+            tokens[1:], ("-B",) if subcommand == "checkout" else ("-C", "--force-create")
+        )
+        creates = (
+            _flag_present(flags, "-b", "--orphan")
+            if subcommand == "checkout"
+            else _flag_present(flags, "-c", "--create", "--orphan")
+        )
+        if force_create:
+            # `checkout -B` / `switch -C` reset an EXISTING branch to the start
+            # point; commits only on the old tip are dropped.
+            rest = list(positionals)
+            if rest and rest[0] == force_create:
+                rest = rest[1:]
+            add(
+                RULE_BRANCH_DELETE_FORCE,
+                branch_hint=force_create,
+                refspecs=(rest[0] if rest else "HEAD",),
+                detail="%s resets an existing branch"
+                % ("checkout -B" if subcommand == "checkout" else "switch -C"),
+                ambiguity="branch_reset",
+            )
+            if _flag_present(flags, "-f", "--force", "--discard-changes"):
+                add(
+                    RULE_CHECKOUT_DISCARD,
+                    path_hint=".",
+                    detail="forced checkout overwrites local files",
+                )
+        elif _flag_present(flags, "--ours", "--theirs"):
+            # Picking one side overwrites the working-tree file, including a
+            # resolution the user already typed by hand.
+            add(
+                RULE_CHECKOUT_DISCARD,
+                path_hint=positionals[-1] if positionals else ".",
+                detail="conflict side selection overwrites working-tree files",
+                ambiguity="conflict_side",
+            )
+        elif creates and not path_like and "--" not in flags and not _flag_present(
+            flags, "-f", "--force", "--discard-changes"
+        ):
+            add(RULE_NON_DESTRUCTIVE, detail="%s creates a new branch" % subcommand)
         elif _flag_present(flags, "-f", "--force", "--discard-changes"):
             add(
                 RULE_CHECKOUT_DISCARD,
@@ -996,10 +1079,6 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
                 detail="checkout target may be a path or a branch",
                 ambiguity="path_or_ref",
             )
-        elif subcommand == "switch" and _flag_present(
-            flags, "-c", "-C", "--create", "--force-create"
-        ):
-            add(RULE_NON_DESTRUCTIVE, detail="switch creates a branch")
 
     elif subcommand == "restore":
         staged_only = _flag_present(flags, "--staged") and not _flag_present(
@@ -1147,6 +1226,15 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
         or positionals[0] in ("status", "summary", "--quiet", "--cached")
     ):
         add(RULE_NON_DESTRUCTIVE, detail="submodule status")
+
+    elif subcommand == "merge" and _flag_present(flags, "--abort"):
+        # `merge --abort` is `reset --merge`: hand-made conflict resolutions
+        # and edits made since the merge started are discarded.
+        add(
+            RULE_RESET_KEEP,
+            detail="merge --abort resets to the pre-merge state",
+            ambiguity="merge_abort",
+        )
 
     elif subcommand == "merge":
         add(RULE_MERGE, branch_hint=positionals[0] if positionals else None)

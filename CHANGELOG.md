@@ -6,9 +6,28 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Added
+
+* `sim/`: isolated git simulator (temp repos, local bare remotes, runtime-generated
+  synthetic credentials) with a 51-scenario catalogue, seeded property tests,
+  multi-process concurrency tests and a mutation probe (`node sim/mutate.mjs`).
+* Commit preflight and `git commit` (incl. `-a`) scan added lines for
+  credential-shaped values (`secret_content`, `DENY_SECRET_CONTENT_IN_COMMIT`).
+
 ### Fixed
 
 * Detect OpenCode's plural `.opencode/plugins/` layout in `safegit doctor`.
+* `safegit preflight` crashed with `NameError` whenever it had a finding.
+* The `diff_check` finding copied the offending diff line (possibly a
+  credential) into the receipt and audit log; it now reports locations only.
+* Push decisions consider every refspec (`git push origin feature main`),
+  `push --delete a main` is denied.
+* `branch -D a b` checks every branch; `checkout -B`, `switch -C` and
+  `branch -f` need the owner when they drop commits; `checkout -b new` is
+  no longer `UNKNOWN`.
+* `merge --abort` and `checkout --ours/--theirs` are denied when they would
+  discard hand-made conflict resolutions or edits.
+* `worktree remove --force` reads the dirt of the linked worktree itself.
 
 ## 0.1.0 - release candidate
 

@@ -108,8 +108,10 @@ class RuleRegressionTests(unittest.TestCase):
             "git init",
             "git rm --cached file.txt",
             "git update-index --refresh",
-            "git checkout --ours conflicted.txt",
+            # `checkout --ours/--theirs` moved to a state-aware rule (gitsim
+            # gap merge/checkout-theirs-dot): see test_gitsim_regressions.py.
             "git switch -c new-branch",
+            "git checkout -b new-branch",
         ):
             rules = self.rules(command)
             self.assertTrue(rules, "%r classified as nothing" % command)
