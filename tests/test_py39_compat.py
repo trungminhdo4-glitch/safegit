@@ -49,7 +49,7 @@ class Py39CompatTests(unittest.TestCase):
                 elif isinstance(node, ast.Call) and getattr(node.func, "id", None) in {"isinstance", "issubclass"} and len(node.args) == 2:
                     value = node.args[1]
                 if value is not None and _is_type_union(value):
-                    offenders.append(f"{path.relative_to(SRC)}:{node.lineno}")
+                    offenders.append(f"{path.relative_to(SRC)}:{getattr(node, 'lineno', '?')}")
         self.assertEqual(offenders, [], "use typing.Union for runtime type expressions (Python 3.9)")
 
 
