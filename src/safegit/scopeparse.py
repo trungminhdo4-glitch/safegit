@@ -165,6 +165,8 @@ def parse(command: str, dialect: str = DIALECT_BASH) -> ParseResult:
     """
     if not isinstance(command, str) or not command.strip():
         return ParseResult(commands=[], unknown_reasons=[])
+    if len(command) > MAX_SCOPED_CHARS:
+        return ParseResult(commands=[], unknown_reasons=["COMMAND_TOO_LONG_FOR_SCOPE"])
     return _Parser().run(command, dialect)
 
 
@@ -223,19 +225,27 @@ def _is_operand(tokens: list[str], index: int) -> bool:
     return tokens[0] == "flock" and index == 1
 
 
-_HERE_STRING = re.compile(r"@(['\"])[ \t]*\r?\n.*?\r?\n\1@", re.DOTALL)
-
-
 def _without_here_strings(text: str) -> tuple[str, list[str]]:
     """PowerShell here-strings as plain words, plus what "..." ones run."""
     bodies: list[str] = []
-
-    def replace(match: re.Match[str]) -> str:
-        if match.group(1) == '"':
-            bodies.append(match.group(0))
-        return "HERESTRING"
-
-    return _HERE_STRING.sub(replace, text), bodies
+    out: list[str] = []
+    index = 0
+    while True:
+        starts = [at for at in (text.find("@'\n", index), text.find('@"\n', index)) if at >= 0]
+        if not starts:
+            break
+        start = min(starts)
+        quote = text[start + 1]
+        end = text.find("\n" + quote + "@", start + 2)
+        if end < 0:
+            break
+        if quote == '"':
+            bodies.append(text[start + 2 : end])
+        out.append(text[index:start])
+        out.append("HERESTRING")
+        index = end + 3
+    out.append(text[index:])
+    return "".join(out), bodies
 
 
 def from_plain(commands: list[plain.PlainCommand], dialect: str) -> ParseResult:
@@ -279,50 +289,23 @@ class _Parser:
                 steps = shellscope.loosen(steps)
             if command.before != "|":
                 self.pipelines += 1
-            raw = list(command.argv)
-            tokens, assignments = strip_wrappers(raw)
-            if not tokens:
-                continue
+            argv = list(command.argv)
             parsed = ParsedCommand(
-                argv=tuple(tokens),
-                raw=" ".join(raw),
+                argv=tuple(argv),
+                raw=" ".join(argv),
                 nested_depth=item.depth,
-                env_assignments=tuple(assignments),
-                dynamic=(False,) * len(tokens),
+                dynamic=(False,) * len(argv),
                 steps=tuple(steps),
                 pipeline=self.pipelines,
                 heredocs=command.heredocs,
                 outputs=command.outputs,
             )
-            head = basename(tokens[0])
-            # A wrapper ("timeout 5 cd x") runs a child: nothing changes here.
-            step = shellscope.directory_step(
-                tokens, [False] * len(tokens), kind=shellscope.STEP_SURE, program=head
-            )
-            if step is not None and len(tokens) == len(raw):
+            if argv[0] == "cd":
                 self.commands.append(parsed)
-                if command.before == "||" or command.before == "|":
-                    step = shellscope.loosen([step])[0]
-                steps.append(step)
-                continue
-            inner = plain.shell_body(tokens)
-            if inner is not None:
-                self.commands.append(parsed)
-                body = plain.recognise(inner, DIALECT_BASH)
-                assert body is not None  # recognise() checked it
-                self.add_plain(
-                    body,
-                    _Pending("", item.depth + 1, False, DIALECT_BASH, steps, None, 0),
-                )
-                self.pipelines += 1
-            elif head in _INTERPRETERS:
-                self._parse_interpreter(
-                    parsed,
-                    head,
-                    item,
-                    steps,
-                    [shellscope.Heredoc(0, text, False) for text in command.heredocs],
-                )
+                kind = shellscope.STEP_MAYBE if command.before == "||" else shellscope.STEP_SURE
+                steps.append((kind, argv[1]))
+            elif argv[0] in _INTERPRETERS:
+                self._parse_interpreter(parsed, argv[0], item, steps, [])
             else:
                 self.commands.append(parsed)
 
@@ -402,7 +385,7 @@ class _Parser:
         if not powershell and not item.is_code:
             text, heredocs = shellscope.extract_heredocs(text)
         if powershell and "@" in text:
-            text, bodies = _without_here_strings(text)
+            text, bodies = _without_here_strings(text.replace("\r\n", "\n"))
             for body in bodies:
                 for span in shellscope.find_spans(body.replace("'", " "), powershell=True):
                     self._nest(
@@ -708,6 +691,7 @@ class _Parser:
             )
 
 
+MAX_SCOPED_CHARS = 30_000
 _GIT_HEADS = frozenset({"git", "git.exe", "git.cmd"})
 
 

@@ -2,8 +2,8 @@
 
 ``python tool.py`` and ``python -c "<the same text>"`` run the same code, yet
 only the second one shows it.  With ``inspect`` SafeGit reads the named file and
-judges its text exactly like the inline form: shell scripts are parsed, program
-text is searched for git commands it would run and for guarded paths.
+judges its text like the inline form: it is searched for git commands it would
+run and for guarded paths.  Shell scripts are not cleared this way.
 
 This is visibility, not isolation.  Imports, generated code and data are not
 followed, so a cleared program is *not proven safe*; use an operating-system
@@ -16,7 +16,7 @@ from __future__ import annotations
 import dataclasses
 import os
 
-from . import gitop, shellparse, shellscope
+from . import shellparse, shellscope
 
 MAX_PROGRAM_BYTES = 512_000
 MAX_PROGRAMS = 8
@@ -24,11 +24,6 @@ MAX_INSPECT_SECONDS = 1.0
 
 LIMITATION = "PROGRAM_SOURCE_INSPECTED_NOT_PROVEN_SAFE"
 
-KIND_SHELL = "shell"
-KIND_CODE = "code"
-KIND_MODULE = "module"
-
-_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 _PYTHON = frozenset({"python", "python3", "python.exe", "python3.exe", "py"})
 _NODE = frozenset({"node", "node.exe"})
 
@@ -39,24 +34,20 @@ _PLAIN_OPTIONS = {
         "--test --check -c --no-warnings --enable-source-maps --expose-gc --trace-warnings"
         " --experimental-strip-types --experimental-test-coverage --use-strict".split()
     ),
-    "shell": frozenset("-e -u -x -v -eu -ex -eux -euo -l -le".split()),
 }
 _VALUE_OPTIONS = {
     "python": frozenset({"-W", "-X"}),
     "node": frozenset({"--test-name-pattern", "--test-reporter", "--max-old-space-size"}),
-    "shell": frozenset({"-o"}),
 }
 # "python -m X" for tools that SafeGit does not guard when called directly.
 # Installers and modules that run another file are deliberately absent.
-TOOL_MODULES = frozenset(
-    "pytest unittest json.tool py_compile compileall mypy ruff black flake8 pyright"
-    " basedpyright".split()
-)
+TOOL_MODULES = frozenset({"pytest", "unittest"})
+
+
 @dataclasses.dataclass(frozen=True)
 class Program:
     """Source text of one program a command runs."""
 
-    kind: str
     text: str
     path: str
 
@@ -66,7 +57,7 @@ def locate(
     parsed: shellparse.ParseResult,
     directory: str,
 ) -> list[Program] | None:
-    """Every program text ``command`` runs, or None when it cannot be seen.
+    """Every Python or Node text ``command`` runs, None when it cannot be seen.
 
     Called for plain text only: there are no variables, substitutions or
     sub-shells, and every command of the string is in ``parsed.commands``.
@@ -75,18 +66,9 @@ def locate(
     if not _nothing_else_runs(parsed, command):
         return None
     head = shellparse.basename(command.argv[0])
-    family = (
-        "python"
-        if head in _PYTHON
-        else "node"
-        if head in _NODE
-        else "shell"
-        if head in _SHELLS
-        else ""
-    )
-    if not family or any(key.upper() in _LOADER_VARIABLES for key, _ in command.env_assignments):
+    family = "python" if head in _PYTHON else "node" if head in _NODE else ""
+    if not family:
         return None
-    kind = KIND_SHELL if family == "shell" else KIND_CODE
     argv, dynamic = command.argv, command.dynamic
     index = 1
     testing = False
@@ -106,7 +88,7 @@ def locate(
             continue
         break
     operands = list(argv[index:])
-    if any("git" in word.lower().split() for word in operands):
+    if any("git" in word.lower() for word in operands):
         return None
     if family == "python" and operands and operands[0] == "-m":
         return _module(operands[1:], directories)
@@ -116,15 +98,10 @@ def locate(
         files = operands
         if any(char in word for word in files for char in "*?"):
             files = []
-        return _read_all(files, kind, directories) if files else []
+        return _read_all(files, directories) if files else []
     if not operands or operands[0].startswith("-"):
         return None
-    return _read_all(operands[:1], kind, directories)
-
-
-_LOADER_VARIABLES = frozenset(
-    {"PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "NODE_OPTIONS", "NODE_PATH", "BASH_ENV", "ENV"}
-)
+    return _read_all(operands[:1], directories)
 
 
 def _module(
@@ -143,7 +120,7 @@ def _module(
             return None
         for candidate in (relative + ".py", relative + "/__main__.py"):
             if os.path.isfile(os.path.join(directory, candidate)):
-                return _read_all([candidate], KIND_CODE, directories)
+                return _read_all([candidate], directories)
         if os.path.exists(os.path.join(directory, top)) or os.path.exists(
             os.path.join(directory, top + ".py")
         ):
@@ -153,7 +130,6 @@ def _module(
 
 def _read_all(
     names: list[str],
-    kind: str,
     directories: list[str],
 ) -> list[Program] | None:
     if len(names) > MAX_PROGRAMS:
@@ -165,41 +141,32 @@ def _read_all(
         text = read_program(path)
         if text is None:
             return None
-        found.append(Program(kind, text, path))
+        found.append(Program(text, path))
     return found
 
 
-# Programs that neither write files nor run anything: what they are combined
-# with is still the file that was read.
-_BYSTANDERS = frozenset(
-    "cd echo ls cat grep rg head tail wc sort uniq cut tr pwd true false sleep date printf"
-    " select-object select-string measure-object out-null out-string get-content get-childitem"
-    " write-output write-host where select format-table ft".split()
-)
-_BYSTANDER_GIT = frozenset("status log diff show rev-parse ls-files".split())
+# What a run may be combined with: entering a directory and shortening output.
+_FILTERS = frozenset({"head", "tail", "wc", "grep"})
 
 
 def _nothing_else_runs(
     parsed: shellparse.ParseResult, command: shellparse.ParsedCommand
 ) -> bool:
-    """True when no other command of the string could change what is run."""
+    """True when the string only enters directories, runs and filters output."""
+    seen = False
     for other in parsed.commands:
-        if other.outputs:
-            names = {os.path.basename(item.replace("\\", "/")).lower() for item in other.outputs}
-            if any(
-                os.path.basename(word.replace("\\", "/")).lower() in names
-                for word in command.argv[1:]
-            ):
-                return False
-        if other is command or other in parsed.opaque:
-            continue
-        program = shellparse.basename(other.argv[0])
-        if gitop.is_git_program(other.argv[0]):
-            if len(other.argv) < 2 or other.argv[1] not in _BYSTANDER_GIT:
-                return False
-        elif program not in _BYSTANDERS:
+        if other.outputs or other.heredocs:
             return False
-    return len(parsed.opaque) == 1 or parsed.opaque[0] is command
+        if other is command:
+            if seen:
+                return False
+            seen = True
+        elif other.argv[0] == "cd":
+            if seen:
+                return False
+        elif not seen or other.argv[0] not in _FILTERS or other.pipeline != command.pipeline:
+            return False
+    return len(parsed.opaque) == 1
 
 
 def read_program(path: str) -> str | None:

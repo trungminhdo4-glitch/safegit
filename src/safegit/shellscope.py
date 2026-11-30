@@ -617,7 +617,7 @@ def code_commands(code: str) -> tuple[list[str], bool]:
             return commands, False
         value = next(group for group in match.groups() if group is not None)
         value = value.replace('\\"', '"').replace("\\'", "'").replace("\\n", "\n")
-        joined = last_end >= 0 and _LITERAL_JOIN.fullmatch(code, last_end, match.start())
+        joined = last_end >= 0 and _joins(code, last_end, match.start())
         if run and not joined:
             flush()
             run = []
@@ -634,7 +634,29 @@ def code_commands(code: str) -> tuple[list[str], bool]:
     return unique, True
 
 
-# Literals that are adjacent list items or concatenated.
-_LITERAL_JOIN = re.compile(r"(?:[\s,\[\](){}+]|#[^\n]*\n|//[^\n]*\n|/\*.{0,200}?\*/)*", re.DOTALL)
+
+
+def _joins(code: str, start: int, end: int) -> bool:
+    """Only separators and comments stand between two adjacent literals."""
+    index = start
+    while index < end:
+        char = code[index]
+        if char in " \t\r\n,[](){}+":
+            index += 1
+        elif char == "#" or code.startswith("//", index):
+            newline = code.find("\n", index, end)
+            if newline < 0:
+                return False
+            index = newline + 1
+        elif code.startswith("/*", index):
+            close = code.find("*/", index + 2, end)
+            if close < 0:
+                return False
+            index = close + 2
+        else:
+            return False
+    return True
+
+
 _STARTS_GIT = re.compile(r"\s*git(?:\.exe)?\s+\S", re.IGNORECASE)
 _MENTIONS_GIT = re.compile(r"(?<![\w.-])git(?:\.exe)?(?![\w-])", re.IGNORECASE)

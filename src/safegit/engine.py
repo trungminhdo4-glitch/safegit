@@ -736,6 +736,30 @@ def _anchor_findings(
     return findings
 
 
+def _has_redirect_target(segment: str) -> bool:
+    depth = 0
+    quote: str | None = None
+    index = 0
+    while index < len(segment):
+        char = segment[index]
+        if quote:
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in ("'", '"'):
+            quote = char
+            index += 1
+            continue
+        if char == ">":
+            depth += 1
+            index += 1
+            continue
+        index += 1
+    return depth > 0
+
+
+
 def _text_may_write(parsed: shellparse.ParseResult, segment: str) -> bool:
     """Return True when the command may modify files.
 
@@ -745,17 +769,55 @@ def _text_may_write(parsed: shellparse.ParseResult, segment: str) -> bool:
     at the path; a false "read only" would silently disable path
     protection.
     """
-    if shellscope.redirect_targets(segment):
+    if _has_redirect_target(segment):
         return True
     for command in parsed.commands:
         program = shellparse.basename(command.argv[0])
         if program in _WRITE_VERBS:
             return True
-        if program in _INTERPRETER_PROGRAMS or program in _MORE_WRITERS:
-            return True
-        if any(word in _IN_PLACE_OPTIONS for word in command.argv[1:]):
+        if program in _INTERPRETER_PROGRAMS:
             return True
     return False
+
+
+def _conservative_anchor_findings(
+    command: str,
+    *,
+    policy: policy_module.Policy,
+    writes: bool,
+    reporoot: str,
+) -> list[Finding]:
+    if not writes or not command:
+        return []
+    haystack = command.replace("\\", "/").lower()
+    findings: list[Finding] = []
+    for rule_id, anchor in _path_anchors(policy):
+        if anchor not in haystack:
+            continue
+        verdict = policy.rule_verdict(rule_id)
+        if rule_id == policy_module.FS_SECRET_WRITE and any(
+            _match_glob(anchor, anchor, allowed)
+            for allowed in policy_module.SECRET_PATH_ALLOWLIST
+        ):
+            continue
+        findings.append(
+            Finding(
+                rule_id=rule_id,
+                verdict=verdict,
+                reason_code={
+                    policy_module.FS_SECRET_WRITE: REASON_DENY_SECRET_PATH,
+                    policy_module.FS_CI_WRITE: REASON_REQUIRE_OWNER_CI,
+                }.get(rule_id, REASON_DENY_PROTECTED_PATH),
+                message="Command text references a guarded path (%s) from an interpreter or writer"
+                % anchor,
+                action=command[:MAX_TOKEN_CHARS],
+                evidence={"anchor": anchor, "inside_repo": bool(reporoot)},
+                limitations=["OPAQUE_COMMAND_PATH_SCAN_IS_ANCHOR_BASED"],
+            )
+        )
+        if verdict == DENY:
+            break
+    return findings
 
 
 def _command_path_tokens(parsed: shellparse.ParseResult) -> list[str]:
@@ -790,7 +852,7 @@ def _conservative_path_findings(
     tokens = _command_path_tokens(parsed)
     writes = _text_may_write(parsed, raw)
     findings.extend(
-        _anchor_findings(raw, policy=policy, writes=writes, reporoot=reporoot)
+        _conservative_anchor_findings(raw, policy=policy, writes=writes, reporoot=reporoot)
     )
     if not tokens:
         return findings, warnings
@@ -862,49 +924,28 @@ def _sed_writes(argv: tuple[str, ...]) -> bool:
 
 
 def _is_write_command(command: shellparse.ParsedCommand) -> bool:
-    """Return True when the command may modify files.
+    """Return True unless the command is known only to read.
 
-    Conservative by construction: an interpreter invocation counts as a
-    possible write, because the file APIs it can reach are not visible in
-    the command line.  A false "may write" only costs a more careful look
-    at the path; a false "read only" would silently disable path
-    protection.
+    Enumerating writers would have to be complete; enumerating readers only
+    has to be right.
     """
     if _output_targets(command):
         return True
     program = shellparse.basename(command.argv[0])
-    if program == "find":
-        return any(
-            token in ("-delete", "-exec", "-execdir", "-ok", "-okdir")
-            or token.startswith(("-fprint", "-fls"))
-            for token in command.argv[1:]
-        )
     if program == "sed":
         return _sed_writes(command.argv)
-    if program in _GIT_PROGRAMS and "mv" in command.argv[1:]:
-        return True
-    return (
-        program in _WRITE_VERBS
-        or program in _MORE_WRITERS
-        or program in _INTERPRETER_PROGRAMS
-        or any(word in _IN_PLACE_OPTIONS for word in command.argv[1:])
-    )
+    if program in _GIT_PROGRAMS:
+        return "mv" in command.argv[1:] or any(
+            word.startswith(("--output", "-o", "--upload-pack", "--exec", "-c", "--config"))
+            for word in command.argv[1:]
+        )
+    return program not in plain.READERS
 
 
 def _output_targets(command: shellparse.ParsedCommand) -> list[str]:
     if command.outputs is not None:
         return list(command.outputs)
     return shellscope.redirect_targets(command.raw)
-
-
-_IN_PLACE_OPTIONS = frozenset(
-    "-i --in-place --inplace --write --fix --overwrite --output -o -O --save".split()
-)
-# Programs that replace, delete or create the files they are given.
-_MORE_WRITERS = frozenset(
-    "gzip gunzip bzip2 xz zstd shred unlink rsync patch ex ed awk gawk mawk curl wget tar unzip"
-    " 7z scp vi vim nvim nano emacs code cpi mi ri rni ni sc ac clc move copy rename md mkdir ln split csplit".split()
-)
 
 
 def _path_tokens(
@@ -999,7 +1040,10 @@ def _scoped_path_findings(
             shellscope.check_deadline(step << 8)
             directories = everywhere
             if directories is None:
-                directories, _ = shellscope.resolve_directories(command.steps, base)
+                directories, unknown = shellscope.resolve_directories(command.steps, base)
+                if unknown:
+                    findings.append(_parse_finding(["TOO_MANY_DIRECTORIES"], raw))
+                    return findings
             native = shellscope.native_path(os.path.expanduser(token))
             candidates = (
                 [native]
@@ -1984,9 +2028,6 @@ def evaluate(
         return _evaluate(tool_name, tool_args, ctx=ctx, non_interactive=non_interactive)
 
 
-MAX_SCRIPT_DEPTH = 2
-
-
 def _command_findings(
     command: str,
     dialect: str,
@@ -1995,7 +2036,6 @@ def _command_findings(
     ctx: EngineContext,
     effects_by_repo: dict[str, sequence.Effects],
     evidence: dict[str, Any],
-    depth: int = 0,
 ) -> tuple[list[Finding], list[str]]:
     """Judge everything one shell text runs.
 
@@ -2012,7 +2052,6 @@ def _command_findings(
             ctx=ctx,
             effects_by_repo=effects_by_repo,
             evidence=evidence,
-            depth=depth,
         )
     parsed = shellparse.parse(command, dialect)
     findings: list[Finding] = []
@@ -2021,7 +2060,7 @@ def _command_findings(
         limitations.extend(parsed.unknown_reasons)
         findings.append(_parse_finding(parsed.unknown_reasons, command))
     reporoot = ""
-    if gitop.resolve_invocations(parsed) or _text_may_write(parsed, command):
+    if gitop.resolve_invocations(parsed) or _command_path_tokens(parsed):
         state = _state_for(ctx, base)
         reporoot = state.root if state.available else ""
     path_findings, warnings = _conservative_path_findings(
@@ -2099,6 +2138,10 @@ def _added_findings(
     in the current one.
     """
     scoped = scopeparse.parse(command, dialect)
+    if "COMMAND_TOO_LONG_FOR_SCOPE" in scoped.unknown_reasons:
+        if gitop.resolve_invocations(conservative):
+            return [_parse_finding(scoped.unknown_reasons, command)], scoped.unknown_reasons
+        return [], []
     steps: list[shellscope.Step] = []
     for parsed in (conservative, scoped):
         for item in parsed.commands:
@@ -2167,24 +2210,15 @@ def _judge_plain(
     ctx: EngineContext,
     effects_by_repo: dict[str, sequence.Effects],
     evidence: dict[str, Any],
-    depth: int,
 ) -> tuple[list[Finding], list[str]]:
     """The exact judgement of a plain text."""
     findings: list[Finding] = []
     limitations: list[str] = []
     unknown_reasons = list(parsed.unknown_reasons)
     if parsed.opaque and ctx.policy.opaque_programs == policy_module.OPAQUE_INSPECT:
-        cleared, found, extra = _inspect_programs(
-            parsed,
-            base=base,
-            ctx=ctx,
-            effects_by_repo=effects_by_repo,
-            evidence=evidence,
-            depth=depth,
-        )
+        cleared, extra = _inspect_programs(parsed, base=base, ctx=ctx)
         for reason in cleared:
             unknown_reasons.remove(reason)
-        findings.extend(found)
         limitations.extend(extra)
     if unknown_reasons:
         limitations.extend(unknown_reasons)
@@ -2219,23 +2253,15 @@ def _judge_plain(
 
 
 def _inspect_programs(
-    parsed: shellparse.ParseResult,
-    *,
-    base: str,
-    ctx: EngineContext,
-    effects_by_repo: dict[str, sequence.Effects],
-    evidence: dict[str, Any],
-    depth: int,
-) -> tuple[list[str], list[Finding], list[str]]:
-    """Read the programs a command names and judge their text.
+    parsed: shellparse.ParseResult, *, base: str, ctx: EngineContext
+) -> tuple[list[str], list[str]]:
+    """Read the programs a plain command names and judge their text.
 
-    Returns the parse reasons that no longer apply, plus findings from shell
-    scripts.  Program text that mentions a guarded path or a git command that
-    would not be allowed keeps its reason: whether it really does that is not
-    decidable here, so the result is the same escalation as without reading.
+    Returns the parse reasons that no longer apply.  Text that mentions a
+    guarded path or a git command that would not be allowed keeps its reason:
+    whether it really does that is not decidable here.
     """
     cleared: list[str] = []
-    findings: list[Finding] = []
     limitations: list[str] = []
     for command in parsed.opaque:
         directories, unknown = shellscope.resolve_directories(command.steps, base)
@@ -2246,41 +2272,15 @@ def _inspect_programs(
         found = programs.locate(command, parsed, directories[0])
         if found is None:
             continue
-        pending: list[Finding] = []
-        clean = True
-        for program in found:
-            if program.kind == programs.KIND_SHELL:
-                # A script is only as clear as its own text.
-                if depth >= MAX_SCRIPT_DEPTH or (
-                    plain.recognise(program.text, shellparse.DIALECT_BASH) is None
-                ):
-                    clean = False
-                    break
-                judged, _ = _command_findings(
-                    program.text,
-                    shellparse.DIALECT_BASH,
-                    base=directories[0],
-                    ctx=ctx,
-                    effects_by_repo=effects_by_repo,
-                    evidence=evidence,
-                    depth=depth + 1,
-                )
-                pending.extend(
-                    dataclasses.replace(
-                        finding, message="%s (in %s)" % (finding.message, program.path)
-                    )
-                    for finding in judged
-                    if finding.verdict != ALLOW
-                )
-            elif not _code_is_clear(program.text, directories[0], ctx=ctx):
-                clean = False
-                break
-        if not clean:
+        if not all(
+            time.monotonic() <= ctx.inspect_deadline
+            and _code_is_clear(program.text, directories[0], ctx=ctx)
+            for program in found
+        ):
             continue
         cleared.append(scopeparse.opaque_reason(command))
-        findings.extend(pending)
         limitations.append(programs.LIMITATION)
-    return cleared, findings, limitations
+    return cleared, limitations
 
 
 def _code_is_clear(text: str, directory: str, *, ctx: EngineContext) -> bool:

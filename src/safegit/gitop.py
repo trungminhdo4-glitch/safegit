@@ -1295,7 +1295,7 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             invocation.cwd_hint or invocation.git_dir_hint or invocation.work_tree_hint
         )
         if _harmless_form(subcommand, flags, positionals) and not (
-            subcommand == "mv" and redirected
+            subcommand == "mv" and (redirected or invocation.steps)
         ):
             add(RULE_NON_DESTRUCTIVE, detail="%s in a form that discards nothing" % subcommand)
         elif subcommand in READ_ONLY_SUBCOMMANDS:
@@ -1318,9 +1318,17 @@ def _harmless_form(
     """
     names = {flag.partition("=")[0] for flag in flags}
     if subcommand == "mv":
-        # Without --force git refuses to overwrite; guarded paths are checked
-        # separately because a move is a write.
-        return len(positionals) >= 2 and names <= {"-v", "--verbose", "-k", "--"}
+        # Without --force git refuses to overwrite.  A dotted component could
+        # be, or lead to, a guarded directory.
+        return (
+            len(positionals) >= 2
+            and names <= {"-v", "--verbose", "-k", "--"}
+            and not any(
+                part.startswith(".")
+                for operand in positionals
+                for part in re.split(r"[\\/]", operand)
+            )
+        )
     if subcommand == "branch":
         return 1 <= len(positionals) <= 2 and names <= {
             "-q",
@@ -1329,8 +1337,6 @@ def _harmless_form(
             "--track",
             "--no-track",
         }
-    if subcommand == "init":
-        return len(positionals) <= 1 and names <= {"-q", "--quiet", "-b", "--initial-branch"}
     if subcommand == "bundle":
         return bool(positionals) and positionals[0] in ("verify", "list-heads")
     if subcommand == "apply":

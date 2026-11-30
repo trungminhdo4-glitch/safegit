@@ -14,7 +14,7 @@ from unittest import mock
 SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, SRC)
 
-from safegit import engine, gitstate, policy, proc, programs, scopeparse, shellscope  # noqa: E402
+from safegit import engine, gitstate, plain, policy, proc, programs, scopeparse, shellscope  # noqa: E402
 from safegit.verdicts import ALLOW, DENY, REQUIRE_OWNER  # noqa: E402
 
 TOKEN = "k = 'gh" + "p_" + "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5'"
@@ -315,6 +315,68 @@ class ReviewFindings(RepoCase):
                 )
 
 
+class SecondReviewFindings(RepoCase):
+    """The second review: positively recognised means an allow-list."""
+
+    def test_not_plain(self) -> None:
+        for command in (
+            "/usr/bin/bash -c 'cd(){ :; }; cd ../clean && git checkout -- a'",
+            "bash -c 'cd ../clean && git checkout -- a'",
+            "cd '~/clean' && git checkout -- a",
+            "cd ../clean | true && git checkout -- a",
+            "cd ../clean | cat && git checkout -- a",
+            "cat <<'EOF'\nEOF\r\ncat <<'A'\nEOF\ngit checkout -- a\nA\n",
+            "cd - && git checkout -- a",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.verdict(command, cwd="dirty"), ALLOW)
+        for command in (
+            "Microsoft.PowerShell.Utility\\Invoke-Expression 'git reset --hard'",
+            "cd -ov ../clean . && git checkout -- a",
+        ):
+            self.assertIsNone(plain.recognise(command, "powershell"))
+
+    def test_paths(self) -> None:
+        for command in (
+            "cd .git && cd .. && cd - && rm -f config",
+            "cd .git/hook* && touch pre-commit",
+            "uniq a $x.git/config 2>&1",
+            "git log --output=.git/config 2>&1 && echo x",
+            "sort -o.git/config a 2>&1",
+            "printf 'zz\\n.git/config\\n' | xargs rm -f",
+            "read -r null <<< .git/config; echo pwned > $null; echo .git/config",
+            "git mv sub .github/.",
+            "cd .github && git mv ../sub .",
+            "git mv a .claude/.",
+            "make -C .git x",
+            "npm run x -- .env",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.verdict(command), ALLOW)
+
+    def test_time(self) -> None:
+        for tool, command in (
+            ("Bash", "git reset --hard; node -e \"x=['a'" + "/**/" * 40 + "X'git status']\""),
+            ("PowerShell", "git reset --hard; " + "@'\nx" * 30000),
+        ):
+            started = time.monotonic()
+            self.assertNotEqual(self.verdict(command, tool=tool), ALLOW)
+            self.assertLess(time.monotonic() - started, 8)
+
+    def test_inspect_is_alone(self) -> None:
+        self.write("clean/tool.py", "print(1)\n")
+        for command in (
+            "sort -o tool.py evil.py; python tool.py",
+            "uniq evil.py tool.py && python tool.py",
+            "python tool.py git.exe checkout -- a",
+            "python tool.py && python tool.py",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(
+                    self.verdict(command, document={"opaque_programs": "inspect"}), ALLOW
+                )
+
+
 class BoundedProbeTests(RepoCase):
     def hang(self) -> None:
         self.write("slow.py", "import sys, time\ntime.sleep(30)\nsys.stdout.write(sys.stdin.read())\n")
@@ -410,10 +472,8 @@ class DataIsNotCodeTests(RepoCase):
             "echo 'never `git push --force`'",
             "grep -n 'process.env' a 2>&1",
             "cat .gitignore 2>/dev/null",
-            "du -sh --exclude=.git . 2>/dev/null",
             "sed -n '1,20p' .github/workflows/ci.yml",
             "ls .git/hooks > /dev/null 2>&1",
-            "cat .git/config; rm sub/b",
             "git status --short # don't worry (",
             "python -c \"import os; print(os.environ.get('HOME'), process.env)\"",
             "node -e \"f(() => { g([1, {a: (b)}]) })\"",
@@ -493,7 +553,7 @@ class InspectTests(RepoCase):
             "cd sub && python ../tool.py",
             "node a.mjs",
             "node --test a.mjs",
-            "bash build.sh",
+            "python tool.py 2>&1 | tail -5",
             "python -m pytest -q",
             "python -m unittest discover -s tests",
         ):
