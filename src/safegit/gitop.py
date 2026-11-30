@@ -335,6 +335,10 @@ _KNOWN_LONG_OPTIONS: dict[str, frozenset[str]] = {
     "branch": frozenset(
         {
             "--delete",
+            "--show-current",
+            "--no-color",
+            "--no-column",
+            "--ignore-case",
             "--force",
             "--move",
             "--copy",
@@ -358,7 +362,7 @@ _KNOWN_LONG_OPTIONS: dict[str, frozenset[str]] = {
             "--edit-description",
         }
     ),
-    "reflog": frozenset({"delete", "expire", "show", "exists"}),
+    "reflog": frozenset({ "--format", "--pretty", "--date", "--oneline", "--decorate", "--no-decorate","delete", "expire", "show", "exists"}),
     "gc": frozenset(
         {
             "--prune",
@@ -433,7 +437,7 @@ _KNOWN_LONG_OPTIONS: dict[str, frozenset[str]] = {
         }
     ),
     "stash": frozenset(
-        {
+        { "--format", "--pretty", "--date", "--oneline", "--decorate", "--no-decorate",
             "--include-untracked",
             "--all",
             "--keep-index",
@@ -558,6 +562,9 @@ class GitInvocation:
     # Arguments only known at run time ($VAR, $(...), @splat), message
     # values excepted: the classification cannot rely on them.
     dynamic_args: tuple[str, ...] = ()
+    cwd_is_dynamic: bool = False
+    # Directory changes before the command (shellscope.Step).
+    steps: tuple[tuple[str, str], ...] = ()
 
     @property
     def argv(self) -> tuple[str, ...]:
@@ -684,7 +691,18 @@ def resolve_invocations(parsed: shellparse.ParseResult) -> list[GitInvocation]:
                 env_assignments=command.env_assignments,
                 raw=command.raw,
                 nested_depth=command.nested_depth,
-                dynamic_args=_dynamic_args(command.argv, dynamic, rest),
+                dynamic_args=tuple(
+                    arg
+                    for arg in _dynamic_args(command.argv, dynamic, rest)
+                    # A quoted run-time directory is one word whatever it holds:
+                    # the operation stays known, only the repository does not.
+                    if not (arg == extra["cwd"] and '"%s"' % arg in command.raw)
+                ),
+                cwd_is_dynamic=extra["cwd"] is not None
+                and any(
+                    flag and arg == extra["cwd"] for arg, flag in zip(command.argv, dynamic)
+                ),
+                steps=command.steps,
             )
         )
     return invocations
@@ -1279,7 +1297,9 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             add(RULE_NON_DESTRUCTIVE, detail="pull integrates remote work")
 
     if not ops:
-        if subcommand in READ_ONLY_SUBCOMMANDS:
+        if _harmless_form(subcommand, flags, positionals):
+            add(RULE_NON_DESTRUCTIVE, detail="%s in a form that discards nothing" % subcommand)
+        elif subcommand in READ_ONLY_SUBCOMMANDS:
             add(RULE_NON_DESTRUCTIVE, detail="read-only git subcommand")
         elif subcommand in _KNOWN_BUT_UNCLASSIFIED:
             add(RULE_OTHER, detail="git subcommand without a specific rule")
@@ -1287,6 +1307,42 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             add(RULE_OTHER, detail="unrecognised git subcommand")
 
     return ops
+
+
+def _harmless_form(
+    subcommand: str, flags: frozenset[str], positionals: list[str]
+) -> bool:
+    """Forms of otherwise unclassified subcommands that cannot lose work.
+
+    Each entry lists the options that keep the form harmless; anything else
+    stays unclassified.
+    """
+    names = {flag.partition("=")[0] for flag in flags}
+    if subcommand == "mv":
+        # Without --force git refuses to overwrite; guarded paths are checked
+        # separately because a move is a write.
+        return len(positionals) >= 2 and names <= {"-v", "--verbose", "-k", "--"}
+    if subcommand == "branch":
+        return 1 <= len(positionals) <= 2 and names <= {
+            "-q",
+            "--quiet",
+            "-t",
+            "--track",
+            "--no-track",
+        }
+    if subcommand == "init":
+        return len(positionals) <= 1 and names <= {"-q", "--quiet", "-b", "--initial-branch"}
+    if subcommand == "bundle":
+        return bool(positionals) and positionals[0] in ("verify", "list-heads")
+    if subcommand == "apply":
+        return bool(names & {"--check", "--stat", "--numstat", "--summary"}) and not (
+            names & {"--apply", "--index", "--cached", "-3", "--3way", "-R", "--reject"}
+        )
+    if subcommand == "archive":
+        return not names & {"-o", "--output", "--remote", "--exec"}
+    if subcommand == "hash-object":
+        return "-w" not in names
+    return subcommand in ("merge-tree", "cherry")
 
 
 def classify(invocation: GitInvocation) -> GitOp:

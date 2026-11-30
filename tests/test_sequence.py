@@ -216,12 +216,13 @@ class ReviewFindings(SimRegressionBase):
 
     def test_pathspec_that_matches_nothing_yet(self) -> None:
         self.write(self.repo, "sub/s.py", TOKEN + "\n")
-        for command in (
-            "cd sub && git add s.py && git commit -m x",
-            "git add {s,q}.py && git commit -m x",
-        ):
-            with self.subTest(command=command):
-                self.assertEqual(self.decide(command).verdict, REQUIRE_OWNER)
+        # The directory change is followed, so the file is found and read.
+        self.assertEqual(
+            self.decide("cd sub && git add s.py && git commit -m x").verdict, DENY
+        )
+        self.assertEqual(
+            self.decide("git add {s,q}.py && git commit -m x").verdict, REQUIRE_OWNER
+        )
 
     def test_pathspec_for_a_generated_file_stays_free_in_a_clean_tree(self) -> None:
         command = "touch generated.py && git add generated.py && git commit -m x"

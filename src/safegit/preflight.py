@@ -25,7 +25,7 @@ import subprocess
 from typing import Any
 
 from . import gitop  # noqa: F401  (rules referenced by docs/messages)
-from . import gitstate, policy as policy_module, secretscan
+from . import gitstate, policy as policy_module, proc, secretscan
 from .verdicts import DENY, REQUIRE_OWNER
 
 FAIL = "FAIL"
@@ -108,17 +108,8 @@ def _git(
         "color.ui=false",
     ] + args
     try:
-        completed = subprocess.run(
-            command,
-            cwd=cwd,
-            env=gitstate.build_env(),
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            input=input_text,
+        code, stdout, stderr = proc.run_bounded(
+            command, cwd=cwd, env=gitstate.build_env(), timeout=timeout, input_text=input_text
         )
     except FileNotFoundError:
         return (-2, "", "git executable not found")
@@ -126,7 +117,7 @@ def _git(
         return (-1, "", "timeout")
     except OSError as exc:
         return (-3, "", str(exc)[:400])
-    return completed.returncode, completed.stdout or "", (completed.stderr or "")[:400]
+    return code, stdout, stderr[:400]
 
 
 def _split_nul(text: str) -> list[str]:

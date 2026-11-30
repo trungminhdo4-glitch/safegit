@@ -18,7 +18,7 @@ import time
 from collections.abc import Iterator, Sequence
 from typing import IO
 
-from . import gitstate
+from . import gitstate, proc
 from .sequence import ADD_TRACKED, CommitContent, PendingAdd
 
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -183,7 +183,7 @@ def _scan_diff(
     ]
     scanner = _AddedLineScanner()
     try:
-        process = subprocess.Popen(
+        tree = proc.TreeProcess(
             command,
             cwd=cwd,
             env=gitstate.build_env(),
@@ -195,6 +195,7 @@ def _scan_diff(
         return {}, [SCAN_FAILED]
     # readline() blocks while ANY process holds the pipe (a clean filter outlives
     # a killed git), so the reader is a daemon thread that can be abandoned.
+    process = tree.popen
     stream = process.stdout
     assert stream is not None
     done = threading.Event()
@@ -216,7 +217,8 @@ def _scan_diff(
     threading.Thread(target=read, daemon=True).start()
     finished = done.wait(max(deadline - time.monotonic(), 0.05))
     if not finished or limitations:
-        process.kill()
+        tree.kill_tree()
+    tree.close()
     if not finished:
         # The reader may still append to its own lists: report a fresh one.
         return {}, [SCAN_TRUNCATED]

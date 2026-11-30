@@ -29,6 +29,10 @@ PROFILE_RELAXED = "relaxed"
 PROFILE_CI = "ci"
 PROFILES = (PROFILE_DEFAULT, PROFILE_STRICT, PROFILE_RELAXED, PROFILE_CI)
 
+# What to do with "python tool.py": the program text is not in the command.
+OPAQUE_ESCALATE = "escalate"
+OPAQUE_INSPECT = "inspect"
+
 FS_PROTECTED_WRITE = "fs.protected_write"
 FS_SECRET_WRITE = "fs.secret_write"
 FS_CI_WRITE = "fs.ci_write"
@@ -261,6 +265,7 @@ class Policy:
     commit_preflight: CommitPreflightConfig
     approvals: ApprovalConfig
     audit: AuditConfig
+    opaque_programs: str = OPAQUE_ESCALATE
     source_path: str = ""
     digest: str = ""
 
@@ -268,7 +273,7 @@ class Policy:
         return self.rules.get(rule_id, UNKNOWN)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        document = {
             "schema": self.schema,
             "profile": self.profile,
             "enforcement": self.enforcement,
@@ -288,6 +293,10 @@ class Policy:
             "source_path": self.source_path,
             "digest": self.digest,
         }
+        if self.opaque_programs != OPAQUE_ESCALATE:
+            # Left out at its default so that existing policy digests stay valid.
+            document["opaque_programs"] = self.opaque_programs
+        return document
 
 
 def _profile_rules(profile: str) -> dict[str, str]:
@@ -360,6 +369,8 @@ def validate(document: Any) -> list[str]:
     errors: list[str] = []
     if not isinstance(document, dict):
         return ["POLICY_NOT_AN_OBJECT"]
+    if document.get("opaque_programs", OPAQUE_ESCALATE) not in (OPAQUE_ESCALATE, OPAQUE_INSPECT):
+        errors.append("UNKNOWN_OPAQUE_PROGRAMS:%s" % document.get("opaque_programs"))
     if document.get("schema") != SPEC_VERSION:
         errors.append("UNKNOWN_SCHEMA:%s" % document.get("schema"))
     profile = document.get("profile")
@@ -465,6 +476,7 @@ def from_dict(document: dict[str, Any], *, source_path: str = "") -> Policy:
         commit_preflight=preflight,
         approvals=approvals,
         audit=audit,
+        opaque_programs=str(document.get("opaque_programs", OPAQUE_ESCALATE)),
         source_path=source_path,
     )
     digest_document = policy.to_dict()

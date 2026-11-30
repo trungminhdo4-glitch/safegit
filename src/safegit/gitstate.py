@@ -14,11 +14,16 @@ never hang a tool call.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import os
 import pathlib
 import subprocess
 import time
+from collections.abc import Iterator
+
+from . import proc
 
 DEFAULT_TIMEOUT_SECONDS = 5.0
 DEFAULT_BUDGET_SECONDS = 6.0
@@ -155,6 +160,31 @@ class ProbeBudget:
         return max(min(timeout, self.remaining), MIN_TIMEOUT_SECONDS)
 
 
+# One budget for everything a single decision asks git; see decision_budget().
+_DECISION_BUDGET: contextvars.ContextVar[ProbeBudget | None] = contextvars.ContextVar(
+    "safegit_decision_budget", default=None
+)
+
+
+@contextlib.contextmanager
+def decision_budget(seconds: float = DEFAULT_BUDGET_SECONDS) -> Iterator[ProbeBudget]:
+    """Bound all git calls of one decision together.
+
+    A command that names several repositories would otherwise get one full
+    probe budget per repository and exceed the host's hook timeout.
+    """
+    current = _DECISION_BUDGET.get()
+    if current is not None:
+        yield current
+        return
+    budget = ProbeBudget(seconds)
+    token = _DECISION_BUDGET.set(budget)
+    try:
+        yield budget
+    finally:
+        _DECISION_BUDGET.reset(token)
+
+
 def run_git(
     args: list[str],
     *,
@@ -164,10 +194,11 @@ def run_git(
     git_executable: str,
     budget: ProbeBudget | None = None,
 ) -> tuple[int, str, str]:
-    if budget is not None:
-        if budget.exhausted:
-            return (-4, "", STATE_REASON_BUDGET)
-        timeout = budget.clamp(timeout)
+    for limit in (budget, _DECISION_BUDGET.get()):
+        if limit is not None:
+            if limit.exhausted:
+                return (-4, "", STATE_REASON_BUDGET)
+            timeout = limit.clamp(timeout)
     command = [
         git_executable,
         "-c",
@@ -178,31 +209,14 @@ def run_git(
         "color.ui=false",
     ] + args
     try:
-        completed = subprocess.run(
-            command,
-            cwd=cwd,
-            env=env,
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        code, stdout, stderr = proc.run_bounded(command, cwd=cwd, env=env, timeout=timeout)
     except FileNotFoundError:
         return (-2, "", "git executable not found")
     except subprocess.TimeoutExpired:
         return (-1, "", "timeout")
     except OSError as exc:
         return (-3, "", str(exc)[:MAX_STDERR_CHARS])
-    stdout = completed.stdout or ""
-    if len(stdout) > MAX_OUTPUT_CHARS:
-        stdout = stdout[:MAX_OUTPUT_CHARS]
-    return (
-        completed.returncode,
-        stdout,
-        (completed.stderr or "")[:MAX_STDERR_CHARS],
-    )
+    return code, stdout[:MAX_OUTPUT_CHARS], stderr[:MAX_STDERR_CHARS]
 
 
 def _strip_nul(lines: str) -> list[str]:

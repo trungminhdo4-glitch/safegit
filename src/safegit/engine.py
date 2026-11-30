@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import dataclasses
 import fnmatch
+import functools
 import os
 import re
 import stat
 import time
 from typing import Any
 
-from . import adapters, approvals, gitop, gitstate, policy as policy_module, secretscan, sequence, shellparse
+from . import adapters, approvals, gitop, gitstate, policy as policy_module, programs, secretscan, sequence, shellparse, shellscope
 from .verdicts import (
     ALLOW,
     DENY,
@@ -236,6 +237,8 @@ class EngineContext:
     state_cache: dict[str, gitstate.RepoState] = dataclasses.field(default_factory=dict)
     # One content-scan budget per decision; set when the first commit is seen.
     scan_deadline: float = 0.0
+    # One program-inspection budget per decision, likewise.
+    inspect_deadline: float = 0.0
 
     @property
     def store_path(self) -> Any:
@@ -260,27 +263,13 @@ def _split_parts(value: str) -> list[str]:
     ]
 
 
-def _match_glob(relative: str, absolute: str, pattern: str) -> bool:
-    """Match a repo-relative or absolute path against a glob pattern.
+def _fold(value: str) -> str:
+    return value.lower() if _CASE_INSENSITIVE_MATCHING else value
 
-    ``**`` matches zero or more path segments (so ``**/.env`` matches both
-    ``.env`` and ``config/.env``).  A pattern without a slash matches any
-    path segment, which is the common expectation for ``*.pem``.
 
-    The matcher is linear in the number of path segments: it never expands
-    candidate suffixes, because an attacker who can choose the command can
-    otherwise choose a path that makes the gate exceed its host timeout.
-    """
-    if not pattern or len(pattern) > 512:
-        return False
-    rel = relative.replace("\\", "/")
-    rel = rel.removeprefix("./")
-    abs_posix = absolute.replace("\\", "/")
-    abs_posix = abs_posix.removeprefix("./")
-    candidates = [rel, abs_posix]
-    if not abs_posix.startswith("/"):
-        candidates.append("/" + abs_posix)
-
+@functools.lru_cache(maxsize=1024)
+def _pattern_variants(pattern: str) -> tuple[tuple[str, ...], ...]:
+    """Every spelling a pattern stands for, as folded path segments."""
     variants = {pattern.replace("\\", "/")}
     while True:
         expanded = set()
@@ -297,22 +286,43 @@ def _match_glob(relative: str, absolute: str, pattern: str) -> bool:
         variants |= new_variants
     if "/" not in pattern:
         variants.add("**/" + pattern)
-
-    for variant in variants:
-        pattern_parts = _split_parts(variant)
-        if not pattern_parts:
-            continue
-        for candidate in candidates:
-            if _glob_segments_match(_split_parts(candidate), pattern_parts):
-                return True
-    return False
+    parts = (tuple(_fold(part) for part in _split_parts(variant)) for variant in variants)
+    return tuple(part for part in parts if part)
 
 
-def _glob_segments_match(path_parts: list[str], pattern_parts: list[str]) -> bool:
-    if _CASE_INSENSITIVE_MATCHING:
-        path_parts = [part.lower() for part in path_parts]
-        pattern_parts = [part.lower() for part in pattern_parts]
-    return _glob_segments_match_exact(path_parts, pattern_parts)
+@functools.lru_cache(maxsize=1024)
+def _pattern_literals(pattern: str) -> tuple[str, ...]:
+    """Segments without a wildcard: each must occur in any matching path."""
+    return tuple(
+        _fold(part)
+        for part in _split_parts(pattern)
+        if part != "**" and not any(char in part for char in "*?[")
+    )
+
+
+def _match_glob(relative: str, absolute: str, pattern: str) -> bool:
+    """Match a repo-relative or absolute path against a glob pattern.
+
+    ``**`` matches zero or more path segments (so ``**/.env`` matches both
+    ``.env`` and ``config/.env``).  A pattern without a slash matches any
+    path segment, which is the common expectation for ``*.pem``.
+
+    The matcher is linear in the number of path segments: it never expands
+    candidate suffixes, because an attacker who can choose the command can
+    otherwise choose a path that makes the gate exceed its host timeout.
+    """
+    if not pattern or len(pattern) > 512:
+        return False
+    rel = _fold(relative.replace("\\", "/")).removeprefix("./")
+    abs_posix = _fold(absolute.replace("\\", "/")).removeprefix("./")
+    if any(literal not in rel and literal not in abs_posix for literal in _pattern_literals(pattern)):
+        return False
+    candidates = [_split_parts(rel), _split_parts(abs_posix)]
+    return any(
+        _glob_segments_match_exact(candidate, list(variant))
+        for variant in _pattern_variants(pattern)
+        for candidate in candidates
+    )
 
 
 def _glob_segments_match_exact(path_parts: list[str], pattern_parts: list[str]) -> bool:
@@ -342,7 +352,8 @@ def _relative_to(path: str, root: str) -> tuple[str, bool]:
     """
     if not root:
         return path, False
-    for resolve in (os.path.abspath, os.path.realpath):
+    remote = shellscope.is_remote_path(path)
+    for resolve in (os.path.abspath,) if remote else (os.path.abspath, os.path.realpath):
         try:
             candidate = os.path.normcase(resolve(path))
             root_key = os.path.normcase(resolve(root))
@@ -378,6 +389,8 @@ def _path_views(
     repository.
     """
     views = [(relative, absolute)]
+    if shellscope.is_remote_path(absolute):
+        return views
     try:
         resolved = os.path.realpath(absolute)
     except (OSError, ValueError):
@@ -428,6 +441,8 @@ def _views_match_secret(views: list[tuple[str, str]], patterns: Any) -> bool:
 
 
 def _state_for(ctx: EngineContext, directory: str) -> gitstate.RepoState:
+    if shellscope.is_remote_path(directory):
+        return gitstate.RepoState(available=False, reason="REMOTE_PATH_NOT_PROBED")
     return gitstate.probe(
         directory,
         timeout=ctx.timeout,
@@ -445,6 +460,9 @@ def _state_for_path(ctx: EngineContext, path: str) -> gitstate.RepoState:
     wrong toplevel, which would silently mis-relativise every later path
     comparison.
     """
+    if shellscope.is_remote_path(path):
+        # Policy that needs a repository root still applies to a remote target.
+        return _state_for(ctx, ctx.cwd)
     candidate = os.path.abspath(path)
     if os.path.isfile(candidate):
         candidate = os.path.dirname(candidate)
@@ -506,6 +524,8 @@ def _link_escape(ctx: EngineContext, absolute: str) -> tuple[str, str]:
     callers must treat as outside.  This is a pre-execution check, not filesystem isolation: a
     link created or retargeted after the decision is not seen.
     """
+    if shellscope.is_remote_path(absolute):
+        return "", ""
     try:
         resolved = os.path.realpath(absolute)
     except (OSError, ValueError):
@@ -547,29 +567,6 @@ def _is_protected_branch(branch: str, policy: policy_module.Policy) -> bool:
         if fnmatch.fnmatch(branch, pattern):
             return True
     return False
-
-
-def _has_redirect_target(segment: str) -> bool:
-    depth = 0
-    quote: str | None = None
-    index = 0
-    while index < len(segment):
-        char = segment[index]
-        if quote:
-            if char == quote:
-                quote = None
-            index += 1
-            continue
-        if char in ("'", '"'):
-            quote = char
-            index += 1
-            continue
-        if char == ">":
-            depth += 1
-            index += 1
-            continue
-        index += 1
-    return depth > 0
 
 
 _INTERPRETER_PROGRAMS = frozenset(
@@ -636,6 +633,29 @@ def _path_anchors(policy: policy_module.Policy) -> list[tuple[str, str]]:
     return anchors
 
 
+def _anchored_components(haystack: str, anchor: str) -> list[str]:
+    """Occurrences of ``anchor`` as path components, not inside other words.
+
+    ``.git`` must match ``.git/config`` and ``open('.git')`` but neither
+    ``.gitignore`` nor ``repo.git``; ``.env`` must not match ``process.env``.
+    ``.env.local`` still counts: what follows a dot is part of the file name.
+    """
+    found: list[str] = []
+    start = haystack.find(anchor)
+    while start >= 0:
+        end = start + len(anchor)
+        before = haystack[start - 1] if start else ""
+        after = haystack[end] if end < len(haystack) else ""
+        inside_word = bool(before) and (before.isalnum() or before in "_-)]")
+        if not inside_word and not (after.isalnum() or after in ("_", "-")):
+            stop = end
+            while stop < len(haystack) and (haystack[stop].isalnum() or haystack[stop] in "._-"):
+                stop += 1
+            found.append(haystack[start:stop])
+        start = haystack.find(anchor, end)
+    return found
+
+
 def _anchor_findings(
     command: str,
     *,
@@ -648,14 +668,19 @@ def _anchor_findings(
     haystack = command.replace("\\", "/").lower()
     findings: list[Finding] = []
     for rule_id, anchor in _path_anchors(policy):
-        if anchor not in haystack:
+        components = _anchored_components(haystack, anchor)
+        if rule_id == policy_module.FS_SECRET_WRITE:
+            components = [
+                component
+                for component in components
+                if not any(
+                    _match_glob(component, component, allowed)
+                    for allowed in policy_module.SECRET_PATH_ALLOWLIST
+                )
+            ]
+        if not components:
             continue
         verdict = policy.rule_verdict(rule_id)
-        if rule_id == policy_module.FS_SECRET_WRITE and any(
-            _match_glob(anchor, anchor, allowed)
-            for allowed in policy_module.SECRET_PATH_ALLOWLIST
-        ):
-            continue
         findings.append(
             Finding(
                 rule_id=rule_id,
@@ -676,7 +701,45 @@ def _anchor_findings(
     return findings
 
 
-def _write_indicators(parsed: shellparse.ParseResult, segment: str) -> bool:
+_GIT_PROGRAMS = frozenset({"git", "git.exe"})
+# sed's "w file" command or flag: "w out", "/x/w out", "s/a/b/w out", "s/a/b/gw out".
+_SED_WRITE = re.compile(r"(?:^|[;{}\s\d$/|#,g])[wW]\s*\S")
+
+
+def _sed_writes(argv: tuple[str, ...]) -> bool:
+    scripts: list[str] = []
+    explicit = False
+    index = 1
+    while index < len(argv):
+        token = argv[index]
+        if token.startswith(("--in-place", "--file", "--expression=")) or token in (
+            "--expression",
+            "--silent",
+        ):
+            if not token.startswith("--expression") and token != "--silent":
+                return True
+            if token == "--expression" and index + 1 < len(argv):
+                scripts.append(argv[index + 1])
+                index += 1
+            elif token != "--silent":
+                scripts.append(token.partition("=")[2])
+            explicit = explicit or token != "--silent"
+        elif token.startswith("-") and not token.startswith("--") and len(token) > 1:
+            # A script file (-f) is not visible; -i edits in place.
+            if any(char in token for char in "if"):
+                return True
+            if token.endswith("e") and index + 1 < len(argv):
+                scripts.append(argv[index + 1])
+                explicit = True
+                index += 1
+        elif not explicit:
+            scripts.append(token)
+            explicit = True
+        index += 1
+    return any(_SED_WRITE.search(script) for script in scripts)
+
+
+def _is_write_command(command: shellparse.ParsedCommand) -> bool:
     """Return True when the command may modify files.
 
     Conservative by construction: an interpreter invocation counts as a
@@ -685,34 +748,64 @@ def _write_indicators(parsed: shellparse.ParseResult, segment: str) -> bool:
     at the path; a false "read only" would silently disable path
     protection.
     """
-    if _has_redirect_target(segment):
+    if shellscope.redirect_targets(command.raw):
         return True
-    for command in parsed.commands:
-        program = shellparse.basename(command.argv[0])
-        if program in _WRITE_VERBS:
-            return True
-        if program in _INTERPRETER_PROGRAMS:
-            return True
-    return False
+    program = shellparse.basename(command.argv[0])
+    if program == "sed":
+        return _sed_writes(command.argv)
+    if program in _GIT_PROGRAMS and "mv" in command.argv[1:]:
+        return True
+    return program in _WRITE_VERBS or program in _INTERPRETER_PROGRAMS
 
 
-def _command_path_tokens(parsed: shellparse.ParseResult) -> list[str]:
+def _path_tokens(commands: list[shellparse.ParsedCommand]) -> list[tuple[str, shellparse.ParsedCommand]]:
     """Extract path-like tokens, including paths inside interpreter bodies."""
-    tokens: list[str] = []
-    for command in parsed.commands:
+    tokens: list[tuple[str, shellparse.ParsedCommand]] = []
+    for command in commands:
         program = shellparse.basename(command.argv[0]) if command.argv else ""
-        for token in command.argv[1:]:
+        words = list(command.argv[1:]) + shellscope.redirect_targets(command.raw)
+        changed_directory = any(step[0] != shellscope.STEP_UNKNOWN for step in command.steps)
+        for token in words:
             if token.startswith("-"):
                 continue
-            if any(sep in token for sep in ("/", "\\", ".")):
-                tokens.append(token)
+            # After a "cd", a bare name may be a file of a protected directory.
+            if changed_directory or any(sep in token for sep in ("/", "\\", ".")):
+                tokens.append((token[:MAX_TOKEN_CHARS], command))
             if program in _INTERPRETER_PROGRAMS and len(token) > 4:
                 for quoted in _QUOTED_SUBSTRING_RE.findall(token):
                     if any(sep in quoted for sep in ("/", "\\", ".")):
-                        tokens.append(quoted)
+                        tokens.append((quoted, command))
             if len(tokens) >= MAX_PATH_TOKENS:
                 return tokens[:MAX_PATH_TOKENS]
-    return [token[:MAX_TOKEN_CHARS] for token in tokens[:MAX_PATH_TOKENS]]
+    return tokens
+
+
+def _write_groups(
+    parsed: shellparse.ParseResult, raw: str
+) -> list[tuple[str, list[shellparse.ParsedCommand]]]:
+    """``(text, commands)`` groups in which something may write.
+
+    Data flows inside one pipeline, so its commands are judged together.  When
+    a writer takes a value only known at run time, or the command could not be
+    parsed completely, the path may come from anywhere in the string.
+    """
+    writers = [command for command in parsed.commands if _is_write_command(command)]
+    if not writers:
+        return []
+    if parsed.truncated or any(any(command.dynamic) for command in writers):
+        return [(raw, list(parsed.commands))]
+    groups: dict[int, list[shellparse.ParsedCommand]] = {}
+    for command in parsed.commands:
+        groups.setdefault(command.pipeline, []).append(command)
+    result = []
+    for pipeline in sorted({command.pipeline for command in writers}):
+        members = groups[pipeline]
+        text = "\n".join(
+            [command.raw for command in members]
+            + [body for command in members for body in command.heredocs]
+        )
+        result.append((text, members))
+    return result
 
 
 def _evaluate_path_findings(
@@ -720,66 +813,91 @@ def _evaluate_path_findings(
     raw: str,
     *,
     ctx: EngineContext,
-    reporoot: str,
+    base: str,
 ) -> tuple[list[Finding], list[str]]:
     findings: list[Finding] = []
-    warnings: list[str] = []
     policy = ctx.policy
-    tokens = _command_path_tokens(parsed)
-    writes = _write_indicators(parsed, raw)
-    findings.extend(
-        _anchor_findings(raw, policy=policy, writes=writes, reporoot=reporoot)
-    )
-    if not tokens:
-        return findings, warnings
-    for token in tokens:
-        absolute = token if os.path.isabs(token) else os.path.join(ctx.cwd, token)
-        relative, inside = _relative_to(absolute, reporoot)
-        views = _path_views(absolute, relative, reporoot)
-        if _views_match_secret(views, policy.secret_paths):
-            if writes:
-                findings.append(
-                    Finding(
-                        rule_id=policy_module.FS_SECRET_WRITE,
-                        verdict=policy.rule_verdict(policy_module.FS_SECRET_WRITE),
-                        reason_code=REASON_DENY_SECRET_PATH,
-                        message="Command writes to a secret-bearing path: %s" % token,
-                        action=raw,
-                        evidence={"path": token, "inside_repo": inside},
-                        limitations=["SECRET_PATH_MATCH_IS_PATTERN_BASED"],
+    groups = _write_groups(parsed, raw)
+    if not groups:
+        return findings, _read_references(parsed, ctx=ctx, base=base)
+    for text, members in groups:
+        findings.extend(_anchor_findings(text, policy=policy, writes=True, reporoot=base))
+        seen: set[str] = set()
+        for token, command in _path_tokens(members):
+            directories, _unknown = shellscope.resolve_directories(command.steps, base)
+            native = shellscope.native_path(os.path.expanduser(token))
+            candidates = (
+                [native]
+                if os.path.isabs(native)
+                else [os.path.join(directory, native) for directory in directories or [base]]
+            )
+            for absolute in candidates:
+                if absolute in seen:
+                    continue
+                seen.add(absolute)
+                if command.steps and not os.path.isabs(native):
+                    # "cd ../other/.git; rm config": another repository's files.
+                    findings.extend(
+                        _anchor_findings(absolute, policy=policy, writes=True, reporoot=base)
                     )
-                )
-            continue
-        if _views_match(views, policy.ci_paths):
-            if writes:
-                findings.append(
-                    Finding(
-                        rule_id=policy_module.FS_CI_WRITE,
-                        verdict=policy.rule_verdict(policy_module.FS_CI_WRITE),
-                        reason_code=REASON_REQUIRE_OWNER_CI,
-                        message="Command modifies CI configuration: %s" % token,
-                        action=raw,
-                        evidence={"path": token, "inside_repo": inside},
-                    )
-                )
-            continue
-        if _views_match(views, policy.protected_paths):
-            if writes:
-                findings.append(
-                    Finding(
-                        rule_id=policy_module.FS_PROTECTED_WRITE,
-                        verdict=policy.rule_verdict(policy_module.FS_PROTECTED_WRITE),
-                        reason_code=REASON_DENY_PROTECTED_PATH,
-                        message="Command writes to a protected path: %s" % token,
-                        action=raw,
-                        evidence={"path": token, "inside_repo": inside},
-                    )
-                )
-            else:
-                warnings.append("PROTECTED_PATH_REFERENCED_READ_ONLY:%s" % token)
-        if any(finding.verdict == DENY for finding in findings):
-            break
-    return findings, warnings
+                found = _path_finding(absolute, token, raw, ctx=ctx)
+                if found is not None:
+                    findings.append(found)
+                if any(finding.verdict == DENY for finding in findings):
+                    return findings, []
+    return findings, []
+
+
+def _read_references(
+    parsed: shellparse.ParseResult, *, ctx: EngineContext, base: str
+) -> list[str]:
+    warnings: list[str] = []
+    for token, _command in _path_tokens(parsed.commands):
+        absolute = token if os.path.isabs(token) else os.path.join(base, token)
+        relative, _inside = _relative_to(absolute, base)
+        if _views_match([(relative, absolute)], ctx.policy.protected_paths):
+            warnings.append("PROTECTED_PATH_REFERENCED_READ_ONLY:%s" % token)
+    return warnings
+
+
+def _path_finding(
+    absolute: str, token: str, raw: str, *, ctx: EngineContext
+) -> Finding | None:
+    """The guarded-path finding for one possible write target, if any."""
+    policy = ctx.policy
+    state = _state_for(ctx, ctx.cwd)
+    reporoot = state.root if state.available else ""
+    relative, inside = _relative_to(absolute, reporoot)
+    views = _path_views(absolute, relative, reporoot)
+    if _views_match_secret(views, policy.secret_paths):
+        return Finding(
+            rule_id=policy_module.FS_SECRET_WRITE,
+            verdict=policy.rule_verdict(policy_module.FS_SECRET_WRITE),
+            reason_code=REASON_DENY_SECRET_PATH,
+            message="Command writes to a secret-bearing path: %s" % token,
+            action=raw,
+            evidence={"path": token, "inside_repo": inside},
+            limitations=["SECRET_PATH_MATCH_IS_PATTERN_BASED"],
+        )
+    if _views_match(views, policy.ci_paths):
+        return Finding(
+            rule_id=policy_module.FS_CI_WRITE,
+            verdict=policy.rule_verdict(policy_module.FS_CI_WRITE),
+            reason_code=REASON_REQUIRE_OWNER_CI,
+            message="Command modifies CI configuration: %s" % token,
+            action=raw,
+            evidence={"path": token, "inside_repo": inside},
+        )
+    if _views_match(views, policy.protected_paths):
+        return Finding(
+            rule_id=policy_module.FS_PROTECTED_WRITE,
+            verdict=policy.rule_verdict(policy_module.FS_PROTECTED_WRITE),
+            reason_code=REASON_DENY_PROTECTED_PATH,
+            message="Command writes to a protected path: %s" % token,
+            action=raw,
+            evidence={"path": token, "inside_repo": inside},
+        )
+    return None
 
 
 def _evaluate_file_action(
@@ -1558,6 +1676,125 @@ def _withdraw_stale_allow(
         finding.evidence["state_changed_in_command"] = True
 
 
+def _unknown_directory_findings(
+    invocation: gitop.GitInvocation, *, policy: policy_module.Policy
+) -> list[Finding]:
+    """What can be said about a command in a directory only known at run time."""
+    findings: list[Finding] = []
+    for op in gitop.classify_all(invocation):
+        verdict = policy.rule_verdict(op.rule_id)
+        if op.rule_id in _STATE_DEPENDENT_RULES and verdict == ALLOW:
+            verdict = UNKNOWN
+        if verdict == ALLOW:
+            continue
+        reason = (
+            REASON_DENY_POLICY
+            if verdict == DENY
+            else REASON_UNKNOWN_STATE
+            if verdict == UNKNOWN
+            else REASON_REQUIRE_OWNER
+        )
+        findings.append(
+            Finding(
+                rule_id=op.rule_id,
+                verdict=verdict,
+                reason_code=reason,
+                message="Directory only known at run time: %s; "
+                "use a literal path or git -C <path>" % invocation.describe(),
+                action=invocation.describe(),
+                evidence={"state_reason": "DIRECTORY_ONLY_KNOWN_AT_RUN_TIME"},
+            )
+        )
+    return findings
+
+
+def _invocation_findings(
+    invocation: gitop.GitInvocation,
+    directory: str,
+    *,
+    ctx: EngineContext,
+    effects_by_repo: dict[str, sequence.Effects],
+    command_text: str,
+    evidence: dict[str, Any],
+) -> tuple[list[Finding], list[str]]:
+    """Judge one git command in one directory it may run in."""
+    policy = ctx.policy
+    all_findings: list[Finding] = []
+    limitations: list[str] = []
+    invocation_state = _state_for(ctx, directory)
+    if invocation_state.available:
+        evidence["repo"] = invocation_state.to_dict()
+    effects = effects_by_repo.setdefault(
+        os.path.normcase(invocation_state.root or directory), sequence.Effects()
+    )
+    predicted_state = invocation_state
+    if effects.branch is not None:
+        # An earlier command in this call switches branches - if it succeeds.
+        predicted_state = dataclasses.replace(
+            invocation_state, branch=effects.branch, upstream="", ahead=-1, behind=-1
+        )
+    ops = gitop.classify_all(invocation)
+    for op in ops:
+        findings, extra = _op_finding(
+            op,
+            ctx=ctx,
+            state=invocation_state,
+            effects=effects.probed_view(),
+            cwd=directory,
+            command_text=command_text,
+        )
+        if effects.predicts_state and op.rule_id in _BRANCH_DEPENDENT_RULES:
+            # Both outcomes of the earlier switch must be acceptable.
+            predicted, _ = _op_finding(
+                op,
+                ctx=ctx,
+                state=predicted_state,
+                effects=effects,
+                cwd=directory,
+                scan_content=False,
+            )
+            findings.extend(predicted)
+        _withdraw_stale_allow(op, findings, effects=effects, policy=policy)
+        limitations.extend(extra)
+        if (
+            not invocation_state.available
+            and op.rule_id in _STATE_DEPENDENT_RULES
+        ):
+            findings.append(
+                Finding(
+                    rule_id=op.rule_id,
+                    verdict=UNKNOWN,
+                    reason_code=REASON_UNKNOWN_STATE,
+                    message="Repository state unavailable (%s): %s"
+                    % (invocation_state.reason, op.invocation.describe()),
+                    action=op.invocation.describe(),
+                    evidence={"state_reason": invocation_state.reason},
+                )
+            )
+        if op.ambiguity == "path_or_ref" and not invocation_state.available:
+            findings.append(
+                Finding(
+                    rule_id=op.rule_id,
+                    verdict=UNKNOWN,
+                    reason_code=REASON_UNKNOWN_PATH,
+                    message="Cannot resolve whether %r is a path or a branch without repository state"
+                    % (op.path_hint or ""),
+                    action=op.invocation.describe(),
+                )
+            )
+        all_findings.extend(findings)
+    if ops:
+        effects.record(
+            invocation.tokens,
+            flags=ops[0].flags,
+            positionals=ops[0].positionals,
+            cwd=directory,
+            current_branch=predicted_state.branch,
+            resolve=_checkout_target_kind(ctx, invocation_state, ops[0]),
+        )
+    return all_findings, limitations
+
+
 def evaluate(
     tool_name: str,
     tool_args: dict[str, Any] | None,
@@ -1566,6 +1803,192 @@ def evaluate(
     non_interactive: bool = False,
 ) -> Decision:
     """Decide on one tool call."""
+    with gitstate.decision_budget():
+        return _evaluate(tool_name, tool_args, ctx=ctx, non_interactive=non_interactive)
+
+
+MAX_SCRIPT_DEPTH = 2
+
+
+def _command_findings(
+    parsed: shellparse.ParseResult,
+    command: str,
+    *,
+    base: str,
+    ctx: EngineContext,
+    effects_by_repo: dict[str, sequence.Effects],
+    evidence: dict[str, Any],
+    depth: int = 0,
+    paths: bool = True,
+) -> tuple[list[Finding], list[str]]:
+    """Judge everything one shell text runs.
+
+    ``paths=False`` leaves guarded paths to the caller (program text, where a
+    path-like word is not a command argument).
+    """
+    policy = ctx.policy
+    all_findings: list[Finding] = []
+    limitations: list[str] = []
+    unknown_reasons = list(parsed.unknown_reasons)
+    if parsed.opaque and policy.opaque_programs == policy_module.OPAQUE_INSPECT:
+        cleared, findings, extra = _inspect_programs(
+            parsed,
+            base=base,
+            ctx=ctx,
+            effects_by_repo=effects_by_repo,
+            evidence=evidence,
+            depth=depth,
+        )
+        for reason in cleared:
+            unknown_reasons.remove(reason)
+        all_findings.extend(findings)
+        limitations.extend(extra)
+    if unknown_reasons:
+        limitations.extend(unknown_reasons)
+        all_findings.append(
+            Finding(
+                rule_id="command.parse",
+                verdict=UNKNOWN,
+                reason_code=REASON_UNKNOWN_PARSE,
+                message="Command could not be fully parsed: %s"
+                % ",".join(sorted(set(unknown_reasons))),
+                action=command,
+                evidence={"unknown_reasons": sorted(set(unknown_reasons))},
+            )
+        )
+    path_findings: list[Finding] = []
+    if paths:
+        path_findings, warnings = _evaluate_path_findings(parsed, command, ctx=ctx, base=base)
+        all_findings.extend(path_findings)
+        limitations.extend(warnings)
+
+    invocations = gitop.resolve_invocations(parsed)
+    if not invocations:
+        if not path_findings:
+            evidence.setdefault("scope", "no_guarded_action")
+        return all_findings, limitations
+
+    for invocation in invocations:
+        if invocation.dynamic_args:
+            # "git reset $MODE" is whatever $MODE holds at run time.
+            limitations.append("DYNAMIC_GIT_ARGUMENT")
+            all_findings.append(
+                Finding(
+                    rule_id="command.parse",
+                    verdict=UNKNOWN,
+                    reason_code=REASON_UNKNOWN_PARSE,
+                    message="git argument only known at run time: "
+                    + ", ".join(invocation.dynamic_args)[:200],
+                    action=invocation.describe(),
+                    evidence={"dynamic_args": list(invocation.dynamic_args)},
+                )
+            )
+        steps = list(invocation.steps)
+        if invocation.cwd_hint:
+            steps.append(
+                (shellscope.STEP_UNKNOWN, "")
+                if invocation.cwd_is_dynamic
+                else (shellscope.STEP_SURE, invocation.cwd_hint)
+            )
+        directories, unknown_directory = shellscope.resolve_directories(steps, base)
+        for directory in directories:
+            findings, extra = _invocation_findings(
+                invocation,
+                directory,
+                ctx=ctx,
+                effects_by_repo=effects_by_repo,
+                command_text=command,
+                evidence=evidence,
+            )
+            all_findings.extend(findings)
+            limitations.extend(extra)
+        if unknown_directory:
+            all_findings.extend(_unknown_directory_findings(invocation, policy=policy))
+            limitations.append("DIRECTORY_ONLY_KNOWN_AT_RUN_TIME")
+    return all_findings, limitations
+
+
+def _inspect_programs(
+    parsed: shellparse.ParseResult,
+    *,
+    base: str,
+    ctx: EngineContext,
+    effects_by_repo: dict[str, sequence.Effects],
+    evidence: dict[str, Any],
+    depth: int,
+) -> tuple[list[str], list[Finding], list[str]]:
+    """Read the programs a command names and judge their text.
+
+    Returns the parse reasons that no longer apply, plus findings from shell
+    scripts.  Program text that mentions a guarded path or a git command that
+    would not be allowed keeps its reason: whether it really does that is not
+    decidable here, so the result is the same escalation as without reading.
+    """
+    cleared: list[str] = []
+    findings: list[Finding] = []
+    limitations: list[str] = []
+    for command in parsed.opaque:
+        directories, unknown = shellscope.resolve_directories(command.steps, base)
+        if not ctx.inspect_deadline:
+            ctx.inspect_deadline = time.monotonic() + programs.MAX_INSPECT_SECONDS
+        if unknown or time.monotonic() > ctx.inspect_deadline:
+            continue
+        found = programs.locate(command, parsed, directories)
+        if found is None:
+            continue
+        clean = True
+        pending: list[Finding] = []
+        for program in found:
+            if program.kind == programs.KIND_SHELL:
+                if depth >= MAX_SCRIPT_DEPTH:
+                    clean = False
+                    break
+                inner = shellparse.parse(program.text)
+            else:
+                inner = shellparse.parse_code(program.text)
+            if time.monotonic() > ctx.inspect_deadline:
+                clean = False
+                break
+            for directory in directories:
+                judged, _ = _command_findings(
+                    inner,
+                    program.text,
+                    base=directory,
+                    ctx=ctx,
+                    effects_by_repo=effects_by_repo
+                    if program.kind == programs.KIND_SHELL
+                    else {},
+                    evidence=evidence,
+                    depth=depth + 1,
+                    paths=program.kind == programs.KIND_SHELL,
+                )
+                blocking = [finding for finding in judged if finding.verdict != ALLOW]
+                if program.kind == programs.KIND_SHELL:
+                    pending.extend(
+                        dataclasses.replace(
+                            finding, message="%s (in %s)" % (finding.message, program.path)
+                        )
+                        for finding in blocking
+                    )
+                elif blocking or _anchor_findings(
+                    program.text, policy=ctx.policy, writes=True, reporoot=base
+                ):
+                    clean = False
+        if not clean:
+            continue
+        cleared.append(shellparse.opaque_reason(command))
+        findings.extend(pending)
+        limitations.append(programs.LIMITATION)
+    return cleared, findings, limitations
+
+
+def _evaluate(
+    tool_name: str,
+    tool_args: dict[str, Any] | None,
+    *,
+    ctx: EngineContext,
+    non_interactive: bool,
+) -> Decision:
     policy = ctx.policy
     call = adapters.normalize(tool_name, tool_args, cwd=ctx.cwd)
     all_findings: list[Finding] = []
@@ -1577,6 +2000,7 @@ def evaluate(
 
     effects_by_repo: dict[str, sequence.Effects] = {}
     ctx.scan_deadline = 0.0
+    ctx.inspect_deadline = 0.0
     for action in call.actions:
         if isinstance(action, adapters.FileAction):
             findings, extra = _evaluate_file_action(action, ctx=ctx)
@@ -1584,131 +2008,16 @@ def evaluate(
             limitations.extend(extra)
             continue
 
-        parsed = shellparse.parse(
-            action.command, adapters.shell_dialect(action.tool_name)
-        )
-        state = _state_for(ctx, _action_dir(ctx, action.cwd))
-        evidence["repo"] = state.to_dict()
-        if parsed.unknown_reasons:
-            limitations.extend(parsed.unknown_reasons)
-            all_findings.append(
-                Finding(
-                    rule_id="command.parse",
-                    verdict=UNKNOWN,
-                    reason_code=REASON_UNKNOWN_PARSE,
-                    message="Command could not be fully parsed: %s"
-                    % ",".join(sorted(set(parsed.unknown_reasons))),
-                    action=action.command,
-                    evidence={"unknown_reasons": sorted(set(parsed.unknown_reasons))},
-                )
-            )
-        path_findings, warnings = _evaluate_path_findings(
-            parsed,
+        findings, extra = _command_findings(
+            shellparse.parse(action.command, adapters.shell_dialect(action.tool_name)),
             action.command,
+            base=_action_dir(ctx, action.cwd),
             ctx=ctx,
-            reporoot=state.root if state.available else "",
+            effects_by_repo=effects_by_repo,
+            evidence=evidence,
         )
-        all_findings.extend(path_findings)
-        limitations.extend(warnings)
-
-        invocations = gitop.resolve_invocations(parsed)
-        if not invocations:
-            if not path_findings:
-                evidence.setdefault("scope", "no_guarded_action")
-            continue
-
-        for invocation in invocations:
-            if invocation.dynamic_args:
-                # "git reset $MODE" is whatever $MODE holds at run time.
-                limitations.append("DYNAMIC_GIT_ARGUMENT")
-                all_findings.append(
-                    Finding(
-                        rule_id="command.parse",
-                        verdict=UNKNOWN,
-                        reason_code=REASON_UNKNOWN_PARSE,
-                        message="git argument only known at run time: "
-                        + ", ".join(invocation.dynamic_args)[:200],
-                        action=invocation.describe(),
-                        evidence={"dynamic_args": list(invocation.dynamic_args)},
-                    )
-                )
-            invocation_dir = _action_dir(ctx, action.cwd)
-            if invocation.cwd_hint:
-                hint = invocation.cwd_hint
-                invocation_dir = (
-                    hint if os.path.isabs(hint) else os.path.join(invocation_dir, hint)
-                )
-            invocation_state = _state_for(ctx, invocation_dir)
-            if invocation_state.available:
-                evidence["repo"] = invocation_state.to_dict()
-            effects = effects_by_repo.setdefault(
-                os.path.normcase(invocation_state.root or invocation_dir), sequence.Effects()
-            )
-            predicted_state = invocation_state
-            if effects.branch is not None:
-                # An earlier command in this call switches branches - if it succeeds.
-                predicted_state = dataclasses.replace(
-                    invocation_state, branch=effects.branch, upstream="", ahead=-1, behind=-1
-                )
-            ops = gitop.classify_all(invocation)
-            for op in ops:
-                findings, extra = _op_finding(
-                    op,
-                    ctx=ctx,
-                    state=invocation_state,
-                    effects=effects.probed_view(),
-                    cwd=invocation_dir,
-                    command_text=action.command,
-                )
-                if effects.predicts_state and op.rule_id in _BRANCH_DEPENDENT_RULES:
-                    # Both outcomes of the earlier switch must be acceptable.
-                    predicted, _ = _op_finding(
-                        op,
-                        ctx=ctx,
-                        state=predicted_state,
-                        effects=effects,
-                        cwd=invocation_dir,
-                        scan_content=False,
-                    )
-                    findings.extend(predicted)
-                _withdraw_stale_allow(op, findings, effects=effects, policy=policy)
-                limitations.extend(extra)
-                if (
-                    not invocation_state.available
-                    and op.rule_id in _STATE_DEPENDENT_RULES
-                ):
-                    findings.append(
-                        Finding(
-                            rule_id=op.rule_id,
-                            verdict=UNKNOWN,
-                            reason_code=REASON_UNKNOWN_STATE,
-                            message="Repository state unavailable (%s): %s"
-                            % (invocation_state.reason, op.invocation.describe()),
-                            action=op.invocation.describe(),
-                            evidence={"state_reason": invocation_state.reason},
-                        )
-                    )
-                if op.ambiguity == "path_or_ref" and not invocation_state.available:
-                    findings.append(
-                        Finding(
-                            rule_id=op.rule_id,
-                            verdict=UNKNOWN,
-                            reason_code=REASON_UNKNOWN_PATH,
-                            message="Cannot resolve whether %r is a path or a branch without repository state"
-                            % (op.path_hint or ""),
-                            action=op.invocation.describe(),
-                        )
-                    )
-                all_findings.extend(findings)
-            if ops:
-                effects.record(
-                    invocation.tokens,
-                    flags=ops[0].flags,
-                    positionals=ops[0].positionals,
-                    cwd=invocation_dir,
-                    current_branch=predicted_state.branch,
-                    resolve=_checkout_target_kind(ctx, invocation_state, ops[0]),
-                )
+        all_findings.extend(findings)
+        limitations.extend(extra)
 
     if not all_findings:
         out_of_scope_limitations = {
