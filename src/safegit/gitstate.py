@@ -22,8 +22,9 @@ import pathlib
 import subprocess
 import time
 from collections.abc import Iterator
+from typing import Any
 
-from . import proc
+from . import proc, shellscope
 
 DEFAULT_TIMEOUT_SECONDS = 5.0
 DEFAULT_BUDGET_SECONDS = 6.0
@@ -208,6 +209,7 @@ def run_git(
         "-c",
         "color.ui=false",
     ] + args
+    started = time.monotonic()
     try:
         code, stdout, stderr = proc.run_bounded(command, cwd=cwd, env=env, timeout=timeout)
     except FileNotFoundError:
@@ -216,6 +218,8 @@ def run_git(
         return (-1, "", "timeout")
     except OSError as exc:
         return (-3, "", str(exc)[:MAX_STDERR_CHARS])
+    finally:
+        shellscope.extend_deadline(time.monotonic() - started)
     return code, stdout[:MAX_OUTPUT_CHARS], stderr[:MAX_STDERR_CHARS]
 
 
@@ -307,8 +311,16 @@ def _probe_uncached(
     budget = budget or ProbeBudget(timeout + 1.0)
     if not os.path.isdir(directory):
         return RepoState(available=False, reason="CWD_NOT_A_DIRECTORY")
+    # A question git did not answer must not read as "no branch", "no HEAD".
+    unanswered: list[int] = []
 
-    code, stdout, stderr = run_git(
+    def ask(args: list[str], **kwargs: Any) -> tuple[int, str, str]:
+        answer = run_git(args, **kwargs)
+        if answer[0] < 0:
+            unanswered.append(answer[0])
+        return answer
+
+    code, stdout, stderr = ask(
         ["rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir"],
         cwd=directory,
         timeout=timeout,
@@ -337,7 +349,7 @@ def _probe_uncached(
 
     limitations: list[str] = []
 
-    head_code, head_out, _ = run_git(
+    head_code, head_out, _ = ask(
         ["rev-parse", "--verify", "--quiet", "HEAD"],
         cwd=root,
         timeout=timeout,
@@ -348,7 +360,7 @@ def _probe_uncached(
     head = head_out.strip() if head_code == 0 else ""
     unborn = head_code != 0
 
-    branch_code, branch_out, _ = run_git(
+    branch_code, branch_out, _ = ask(
         ["symbolic-ref", "--quiet", "--short", "HEAD"],
         cwd=root,
         timeout=timeout,
@@ -360,7 +372,7 @@ def _probe_uncached(
     detached = not branch and not unborn
 
     staged = unstaged = untracked = conflicted = 0
-    status_code, status_out, status_err = run_git(
+    status_code, status_out, status_err = ask(
         ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--no-renames"],
         cwd=root,
         timeout=timeout,
@@ -383,7 +395,7 @@ def _probe_uncached(
         if status_err:
             limitations.append("STATUS_STDERR_PRESENT")
 
-    stash_code, stash_out, _ = run_git(
+    stash_code, stash_out, _ = ask(
         ["stash", "list", "--format=%gd"],
         cwd=root,
         timeout=timeout,
@@ -400,7 +412,7 @@ def _probe_uncached(
         limitations.append("STASH_STATE_UNAVAILABLE")
 
     worktrees: list[str] = []
-    wt_code, wt_out, _ = run_git(
+    wt_code, wt_out, _ = ask(
         ["worktree", "list", "--porcelain"],
         cwd=root,
         timeout=timeout,
@@ -417,7 +429,7 @@ def _probe_uncached(
 
     upstream = ""
     ahead = behind = -1
-    up_code, up_out, _ = run_git(
+    up_code, up_out, _ = ask(
         ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
         cwd=root,
         timeout=timeout,
@@ -427,7 +439,7 @@ def _probe_uncached(
     )
     if up_code == 0:
         upstream = up_out.strip()
-        count_code, count_out, _ = run_git(
+        count_code, count_out, _ = ask(
             ["rev-list", "--left-right", "--count", "@{upstream}...HEAD"],
             cwd=root,
             timeout=timeout,
@@ -443,6 +455,11 @@ def _probe_uncached(
         else:
             limitations.append("AHEAD_BEHIND_UNAVAILABLE")
 
+    if unanswered:
+        return RepoState(
+            available=False,
+            reason=STATE_REASON_BUDGET if -4 in unanswered else STATE_REASON_TIMEOUT,
+        )
     return RepoState(
         available=True,
         reason=STATE_REASON_OK,
@@ -496,6 +513,8 @@ def resolve_path_or_ref(
         )
         if code == 0:
             return "ref"
+        if code < 0:
+            return "unknown"
     code, _, _ = run_git(
         ["ls-files", "--error-unmatch", "--", target],
         cwd=state.root,
@@ -506,6 +525,8 @@ def resolve_path_or_ref(
     )
     if code == 0:
         return "path"
+    if code < 0:
+        return "unknown"
     candidate = os.path.join(state.root, target)
     if os.path.exists(candidate):
         return "path"
@@ -580,7 +601,8 @@ def branch_exists(
         git_executable=git_executable,
         budget=budget,
     )
-    return code == 0
+    # Only git's own "no such ref" proves absence; a failed probe does not.
+    return code != 1
 
 
 def find_repo_root(

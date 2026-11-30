@@ -15,15 +15,57 @@ is reported as unknown, never assumed to be the current one.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import os
 import re
-from collections.abc import Callable, Iterable
+import time
+from collections.abc import Iterable, Iterator
+
+
+class ClassificationTimeout(Exception):
+    """Reading a command took longer than a decision may take."""
+
+
+_DEADLINE: contextvars.ContextVar[float] = contextvars.ContextVar(
+    "safegit_classification_deadline", default=0.0
+)
+MAX_CLASSIFICATION_SECONDS = 2.5
+
+
+@contextlib.contextmanager
+def classification_deadline(seconds: float = MAX_CLASSIFICATION_SECONDS) -> Iterator[None]:
+    """Bound everything that reads command text, whatever the text looks like."""
+    if _DEADLINE.get():
+        yield
+        return
+    _DEADLINE.set(time.monotonic() + seconds)
+    try:
+        yield
+    finally:
+        _DEADLINE.set(0.0)
+
+
+def extend_deadline(seconds: float) -> None:
+    """Time spent waiting for git has its own budget and does not count here."""
+    deadline = _DEADLINE.get()
+    if deadline:
+        _DEADLINE.set(deadline + seconds)
+
+
+def check_deadline(step: int) -> None:
+    """Raise when the time is up; ``step`` lets hot loops ask rarely."""
+    if step & 255:
+        return
+    deadline = _DEADLINE.get()
+    if deadline and time.monotonic() > deadline:
+        raise ClassificationTimeout
+
 
 # How a directory change takes effect for the commands after it.
 STEP_SURE = "sure"  # "cd x && git ...": not reached unless the cd worked
-STEP_TRY = "try"  # "cd x; git ...": stays put when the cd failed
-STEP_MAYBE = "maybe"  # conditional, piped, in a function or loop body
+STEP_MAYBE = "maybe"  # it may have failed, or never have been reached
 STEP_UNKNOWN = "unknown"  # target only known at run time
 
 MAX_DIRECTORIES = 8
@@ -41,6 +83,7 @@ def directory_step(
     argv: list[str], dynamic: list[bool], *, kind: str, program: str
 ) -> Step | None:
     """The directory change a command performs, or None."""
+    program = re.split(r"[<>]", program, maxsplit=1)[0]
     if program in _POP_PROGRAMS:
         return (STEP_UNKNOWN, "")
     if program not in _CD_PROGRAMS:
@@ -72,14 +115,10 @@ def directory_step(
         return (STEP_UNKNOWN, "") if program != "cd" else (kind, "~")
     if target_dynamic or target in ("-", "+") or re.match(r"^[-+]\d*$", target):
         return (STEP_UNKNOWN, "")
-    if any(char in target for char in "*?[{"):
+    special = "*?[{" if os.name == "nt" else "*?[{\\"
+    if any(char in target for char in special):
         return (STEP_UNKNOWN, "")
     return (kind, target)
-
-
-def settle(steps: Iterable[Step]) -> list[Step]:
-    """Steps as seen after the ``&&`` chain they were part of has ended."""
-    return [(STEP_TRY, target) if kind == STEP_SURE else (kind, target) for kind, target in steps]
 
 
 def loosen(steps: Iterable[Step]) -> list[Step]:
@@ -126,43 +165,30 @@ def is_remote_path(path: str) -> bool:
     return host not in _LOCAL_HOSTS and host != os.environ.get("COMPUTERNAME", "").lower()
 
 
-def resolve_directories(
-    steps: Iterable[Step],
-    cwd: str,
-    *,
-    is_directory: Callable[[str], bool] = os.path.isdir,
-) -> tuple[list[str], bool]:
-    """Directories a command may run in, and whether some are unknown."""
+def resolve_directories(steps: Iterable[Step], cwd: str) -> tuple[list[str], bool]:
+    """Directories a command may run in, and whether some are unknown.
+
+    Only a ``cd`` that the command is chained to with ``&&`` is certain; after
+    any other one the command may also run where it would have run without it.
+    """
     current: list[str] = [cwd]
     unknown = False
     for kind, target in steps:
         if kind == STEP_UNKNOWN:
-            # Nothing is known any more until an absolute directory follows.
-            current, unknown = [], True
+            unknown = True
             continue
         expanded = native_path(os.path.expanduser(target))
         absolute = os.path.isabs(expanded)
-        moved: list[str] = []
-        stayed = list(current)
-        if absolute:
-            moved = [os.path.normpath(expanded)]
-        else:
-            moved = [os.path.normpath(os.path.join(base, expanded)) for base in current]
+        moved = (
+            [os.path.normpath(expanded)]
+            if absolute
+            else [os.path.normpath(os.path.join(base, expanded)) for base in current]
+        )
         if kind == STEP_SURE:
             current = moved
             unknown = unknown and not absolute
-        elif kind == STEP_TRY and all(
-            not is_remote_path(path) and is_directory(path) for path in moved
-        ):
-            current = moved
-            unknown = unknown and not absolute
         else:
-            current = moved + stayed
-        unique: list[str] = []
-        for path in current:
-            if path not in unique:
-                unique.append(path)
-        current = unique
+            current = [*current, *(path for path in moved if path not in current)]
         if len(current) > MAX_DIRECTORIES:
             current, unknown = current[:MAX_DIRECTORIES], True
     return current, unknown
@@ -178,110 +204,73 @@ class Span:
     body: str
 
 
-_CLOSER = {"(": ")", "{": "}"}
-
-
 def find_spans(text: str, *, powershell: bool) -> list[Span]:
-    """Top-level command-running spans outside single quotes."""
+    """Outermost command-running spans outside single quotes, in one pass."""
     escape = "`" if powershell else "\\"
-    spans: list[Span] = []
+    # Open contexts: (kind, start) with kind one of ( { ` ".
+    stack: list[tuple[str, int]] = []
+    closed: list[Span] = []
     index = 0
-    quote: str | None = None
-    while index < len(text):
+    length = len(text)
+    while index < length:
+        check_deadline(index)
         char = text[index]
-        if quote != "'" and char == escape and index + 1 < len(text):
+        top = stack[-1][0] if stack else ""
+        if char == escape and index + 1 < length:
             index += 2
             continue
-        if quote == "'":
-            if char == "'":
-                quote = None
+        if top == '"':
+            if char == '"':
+                stack.pop()
+            elif text.startswith("$(", index):
+                stack.append(("(", index + 1))
+                index += 1
+            elif char == "`" and not powershell:
+                stack.append(("`", index))
             index += 1
             continue
-        if char == "`" and not powershell:
-            end = _closing_backtick(text, index)
+        if char == "'":
+            end = text.find("'", index + 1)
             if end < 0:
                 index += 1
                 continue
-            spans.append(Span(index, end, "`", text[index + 1 : end].replace("\\`", "`")))
             index = end + 1
             continue
-        start = index
-        if quote == '"':
-            if char == '"':
-                quote = None
-                index += 1
-                continue
-            if not text.startswith("$(", index):
-                index += 1
-                continue
-            start = index + 1
-        elif char in ("'", '"'):
-            quote = char
-            index += 1
-            continue
+        if char == '"':
+            stack.append(('"', index))
+        elif char == "`" and not powershell:
+            if any(kind == "`" for kind, _ in stack):
+                while stack:
+                    kind, start = stack.pop()
+                    if kind == "`":
+                        closed.append(Span(start, index, "`", text[start + 1 : index]))
+                        break
+            else:
+                stack.append(("`", index))
         elif char == "#" and not powershell and (index == 0 or text[index - 1] in " \t\n;"):
-            # A comment: its brackets and apostrophes mean nothing.
             newline = text.find("\n", index)
             if newline < 0:
                 break
             index = newline
             continue
-        if text[start] in _CLOSER:
-            end = _closing_bracket(text, start, escape, backticks=not powershell)
-            if end < 0:
-                index = start + 1
-                continue
-            spans.append(Span(start, end, text[start], text[start + 1 : end]))
-            index = end + 1
-            continue
+        elif char in _CLOSER:
+            stack.append((char, index))
+        elif char in ")}":
+            opener = "(" if char == ")" else "{"
+            if top == opener:
+                _, start = stack.pop()
+                closed.append(Span(start, index, opener, text[start + 1 : index]))
         index += 1
+    # Keep the outermost ones; an opener that never closed hides nothing.
+    closed.sort(key=lambda span: (span.start, -span.end))
+    spans: list[Span] = []
+    for span in closed:
+        if not spans or span.start > spans[-1].end:
+            spans.append(span)
     return spans
 
 
-def _closing_backtick(text: str, start: int) -> int:
-    index = start + 1
-    while index < len(text):
-        if text[index] == "\\":
-            index += 2
-            continue
-        if text[index] == "`":
-            return index
-        index += 1
-    return -1
-
-
-def _closing_bracket(text: str, start: int, escape: str, *, backticks: bool) -> int:
-    """Index of the bracket closing ``text[start]``, or -1."""
-    stack = [_CLOSER[text[start]]]
-    index = start + 1
-    quote: str | None = None
-    while index < len(text):
-        char = text[index]
-        if quote != "'" and char == escape and index + 1 < len(text):
-            index += 2
-            continue
-        if quote:
-            if quote == '"' and text.startswith("$(", index):
-                inner = _closing_bracket(text, index + 1, escape, backticks=backticks)
-                if inner > 0:
-                    index = inner + 1
-                    continue
-            if char == quote:
-                quote = None
-            index += 1
-            continue
-        if char in ("'", '"'):
-            quote = char
-        elif char in _CLOSER:
-            stack.append(_CLOSER[char])
-        elif char in (")", "}"):
-            if char != stack[-1]:
-                return -1
-            stack.pop()
-            if not stack:
-                return index
-        index += 1
-    return -1
+_CLOSER = {"(": ")", "{": "}"}
 
 
 def mask(text: str, spans: Iterable[Span], openers: str) -> str:
@@ -393,7 +382,7 @@ def extract_heredocs(text: str) -> tuple[str, list[Heredoc]]:
 
 # Commands that can give a variable a value the text does not show.
 _VARIABLE_WRITERS = re.compile(
-    r"(?:^|[;&|\n({`]|(?<![\w-])(?:while|until|if|do|then|else|elif|!|command|builtin)\s)\s*"
+    r"(?:^|[;&|\n({`]|(?<![\w-])(?:while|until|if|do|then|else|elif|!|command|builtin)\s)[ \t]*"
     r"(?:(?:read|mapfile|readarray|eval|source|unset|let|getopts|declare|typeset|local|readonly|select|"
     r"printf\s+-v|set-variable|sv|new-variable|nv|clear-variable|remove-variable|param|iex|"
     r"invoke-expression)(?![\w./\\-])|\.\s)",
@@ -407,6 +396,10 @@ _POWERSHELL_WRITERS = re.compile(
 _ASSIGNMENT = re.compile(r"^([A-Za-z_]\w*)=(.*)$", re.DOTALL)
 _PLAIN_VALUE = re.compile(r"^[\w./:\\~+@%,=-]*$")
 _QUOTED_VALUE = re.compile(r"^[^\"`$\n\r!]*$")
+
+
+MAX_VARIABLE_TEXT = 20_000
+MAX_VARIABLES = 32
 
 
 class Variables:
@@ -424,7 +417,8 @@ class Variables:
         hidden = _VARIABLE_WRITERS.search(text) or (
             powershell and _POWERSHELL_WRITERS.search(text)
         )
-        return cls(powershell=powershell, enabled=not hidden)
+        small = len(text) <= MAX_VARIABLE_TEXT
+        return cls(powershell=powershell, enabled=small and not hidden)
 
     def child(self) -> Variables:
         copy = Variables(powershell=self.powershell, enabled=self.enabled)
@@ -454,7 +448,7 @@ class Variables:
 
     def expansions(self, part: str) -> list[str]:
         """``part`` with known variables written out, one text per loop value."""
-        if not self.enabled or "$" not in part:
+        if not self.enabled or "$" not in part or len(self._values) > MAX_VARIABLES:
             return [part]
         texts = [part]
         for key, values in self._values.items():
@@ -541,7 +535,7 @@ class Variables:
 
 _REDIRECT = re.compile(r"(?:\d|&|\*)?>>?\|?\s*(&?\S*)")
 _HARMLESS_TARGET = re.compile(
-    r"^(?:&[-\d].*|/dev/(?:null|stdout|stderr|tty|fd/\d)|\$null|nul|nul:)[;)]*$", re.IGNORECASE
+    r"^(?:&(?:\d+-?|-)|/dev/(?:null|stdout|stderr|tty)|\$null|nul)$", re.IGNORECASE
 )
 
 
@@ -551,6 +545,7 @@ def redirect_targets(segment: str) -> list[str]:
     index = 0
     quote: str | None = None
     while index < len(segment):
+        check_deadline(index)
         char = segment[index]
         if quote:
             if char == quote:
@@ -560,9 +555,6 @@ def redirect_targets(segment: str) -> list[str]:
         if char in ("'", '"'):
             quote = char
             index += 1
-            continue
-        if char == "\\" and index + 1 < len(segment):
-            index += 2
             continue
         if char == ">":
             # "->", "=>" and ">=" are code or comparisons, yet a shell would
@@ -590,7 +582,7 @@ def _word(text: str, start: int) -> str:
         elif char in ("'", '"'):
             quote = char
             continue
-        elif char.isspace() or char in ";|<>":
+        elif char.isspace() or char in ";|<>)":
             break
         out.append(char)
     return "".join(out)
@@ -601,6 +593,7 @@ _STRING_LITERAL = re.compile(
     re.DOTALL,
 )
 MAX_LITERALS = 5000
+MAX_CODE_CHARS = 60_000
 
 
 def code_commands(code: str) -> tuple[list[str], bool]:
@@ -617,6 +610,8 @@ def code_commands(code: str) -> tuple[list[str], bool]:
         if len(run) > 1:
             commands.append(" ".join(run))
 
+    if len(code) > MAX_CODE_CHARS:
+        return [], False
     for count, match in enumerate(_STRING_LITERAL.finditer(code)):
         if count >= MAX_LITERALS:
             return commands, False
@@ -630,10 +625,16 @@ def code_commands(code: str) -> tuple[list[str], bool]:
         commands.append(value)
         last_end = match.end()
     flush()
+    if any(text.strip().lower() in ("git", "git.exe") for text in commands) and not any(
+        _STARTS_GIT.match(text) for text in commands
+    ):
+        # A program list that starts with "git" and continues with a value.
+        commands.append("git $UNKNOWN")
     unique = list(dict.fromkeys(text for text in commands if _MENTIONS_GIT.search(text)))
     return unique, True
 
 
 # Literals that are adjacent list items or concatenated.
-_LITERAL_JOIN = re.compile(r"[\s,\[\](){}]*|\s*\+\s*")
+_LITERAL_JOIN = re.compile(r"(?:[\s,\[\](){}+]|#[^\n]*\n|//[^\n]*\n|/\*.{0,200}?\*/)*", re.DOTALL)
+_STARTS_GIT = re.compile(r"\s*git(?:\.exe)?\s+\S", re.IGNORECASE)
 _MENTIONS_GIT = re.compile(r"(?<![\w.-])git(?:\.exe)?(?![\w-])", re.IGNORECASE)

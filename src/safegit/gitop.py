@@ -691,13 +691,7 @@ def resolve_invocations(parsed: shellparse.ParseResult) -> list[GitInvocation]:
                 env_assignments=command.env_assignments,
                 raw=command.raw,
                 nested_depth=command.nested_depth,
-                dynamic_args=tuple(
-                    arg
-                    for arg in _dynamic_args(command.argv, dynamic, rest)
-                    # A quoted run-time directory is one word whatever it holds:
-                    # the operation stays known, only the repository does not.
-                    if not (arg == extra["cwd"] and '"%s"' % arg in command.raw)
-                ),
+                dynamic_args=_dynamic_args(command.argv, dynamic, rest),
                 cwd_is_dynamic=extra["cwd"] is not None
                 and any(
                     flag and arg == extra["cwd"] for arg, flag in zip(command.argv, dynamic)
@@ -1297,7 +1291,12 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             add(RULE_NON_DESTRUCTIVE, detail="pull integrates remote work")
 
     if not ops:
-        if _harmless_form(subcommand, flags, positionals):
+        redirected = (
+            invocation.cwd_hint or invocation.git_dir_hint or invocation.work_tree_hint
+        )
+        if _harmless_form(subcommand, flags, positionals) and not (
+            subcommand == "mv" and redirected
+        ):
             add(RULE_NON_DESTRUCTIVE, detail="%s in a form that discards nothing" % subcommand)
         elif subcommand in READ_ONLY_SUBCOMMANDS:
             add(RULE_NON_DESTRUCTIVE, detail="read-only git subcommand")
@@ -1335,14 +1334,18 @@ def _harmless_form(
     if subcommand == "bundle":
         return bool(positionals) and positionals[0] in ("verify", "list-heads")
     if subcommand == "apply":
-        return bool(names & {"--check", "--stat", "--numstat", "--summary"}) and not (
-            names & {"--apply", "--index", "--cached", "-3", "--3way", "-R", "--reject"}
-        )
-    if subcommand == "archive":
-        return not names & {"-o", "--output", "--remote", "--exec"}
+        return bool(names & {"--check", "--stat", "--numstat", "--summary"}) and names <= {
+            "--check",
+            "--stat",
+            "--numstat",
+            "--summary",
+            "-v",
+            "--verbose",
+            "--",
+        }
     if subcommand == "hash-object":
-        return "-w" not in names
-    return subcommand in ("merge-tree", "cherry")
+        return not names
+    return subcommand == "cherry" and not names
 
 
 def classify(invocation: GitInvocation) -> GitOp:

@@ -50,18 +50,8 @@ _VALUE_OPTIONS = {
 # Installers and modules that run another file are deliberately absent.
 TOOL_MODULES = frozenset(
     "pytest unittest json.tool py_compile compileall mypy ruff black flake8 pyright"
-    " basedpyright pylint isort tokenize ast this".split()
+    " basedpyright".split()
 )
-# Git subcommands after which a file may no longer be the one that was read.
-_CONTENT_CHANGERS = frozenset(
-    "apply am checkout cherry-pick clone merge pull rebase reset restore revert stash switch"
-    " submodule worktree mv rm init".split()
-)
-_FETCHERS = frozenset(
-    "curl wget tar unzip 7z scp rsync expand-archive invoke-webrequest iwr gh patch".split()
-)
-
-
 @dataclasses.dataclass(frozen=True)
 class Program:
     """Source text of one program a command runs."""
@@ -74,9 +64,16 @@ class Program:
 def locate(
     command: shellparse.ParsedCommand,
     parsed: shellparse.ParseResult,
-    directories: list[str],
+    directory: str,
 ) -> list[Program] | None:
-    """Every program text ``command`` runs, or None when it cannot be seen."""
+    """Every program text ``command`` runs, or None when it cannot be seen.
+
+    Called for plain text only: there are no variables, substitutions or
+    sub-shells, and every command of the string is in ``parsed.commands``.
+    """
+    directories = [directory]
+    if not _nothing_else_runs(parsed, command):
+        return None
     head = shellparse.basename(command.argv[0])
     family = (
         "python"
@@ -109,22 +106,20 @@ def locate(
             continue
         break
     operands = list(argv[index:])
-    redirected = any(word.startswith("<") for word in operands) or "<" in _bare(command.raw)
-    operands = _without_redirections(operands)
-    if command.heredocs and (not operands or operands[0] == "-"):
-        return [Program(kind, body, "") for body in command.heredocs]
+    if any("git" in word.lower().split() for word in operands):
+        return None
     if family == "python" and operands and operands[0] == "-m":
-        return _module(operands[1:], parsed, command, directories)
+        return _module(operands[1:], directories)
     if testing:
-        files = [word for word in operands if not word.startswith("-")]
+        if any(word.startswith("-") for word in operands):
+            return None
+        files = operands
         if any(char in word for word in files for char in "*?"):
             files = []
-        return _read_all(files, kind, parsed, command, directories) if files else []
+        return _read_all(files, kind, directories) if files else []
     if not operands or operands[0].startswith("-"):
         return None
-    if redirected and operands[0].startswith("<"):
-        return None
-    return _read_all(operands[:1], kind, parsed, command, directories)
+    return _read_all(operands[:1], kind, directories)
 
 
 _LOADER_VARIABLES = frozenset(
@@ -132,32 +127,8 @@ _LOADER_VARIABLES = frozenset(
 )
 
 
-def _bare(raw: str) -> str:
-    return raw.replace("<<", "")
-
-
-def _without_redirections(words: list[str]) -> list[str]:
-    kept: list[str] = []
-    skip = False
-    for word in words:
-        if skip:
-            skip = False
-            continue
-        stripped = word.lstrip("0123456789&")
-        if stripped.startswith(">"):
-            skip = stripped in (">", ">>", ">|")
-            continue
-        if stripped.startswith("<<"):
-            skip = stripped in ("<<", "<<-", "<<<")
-            continue
-        kept.append(word)
-    return kept
-
-
 def _module(
     words: list[str],
-    parsed: shellparse.ParseResult,
-    command: shellparse.ParsedCommand,
     directories: list[str],
 ) -> list[Program] | None:
     if not words or not all(part.isidentifier() for part in words[0].split(".")):
@@ -172,7 +143,7 @@ def _module(
             return None
         for candidate in (relative + ".py", relative + "/__main__.py"):
             if os.path.isfile(os.path.join(directory, candidate)):
-                return _read_all([candidate], KIND_CODE, parsed, command, directories)
+                return _read_all([candidate], KIND_CODE, directories)
         if os.path.exists(os.path.join(directory, top)) or os.path.exists(
             os.path.join(directory, top + ".py")
         ):
@@ -183,72 +154,52 @@ def _module(
 def _read_all(
     names: list[str],
     kind: str,
-    parsed: shellparse.ParseResult,
-    command: shellparse.ParsedCommand,
     directories: list[str],
 ) -> list[Program] | None:
-    if len(names) > MAX_PROGRAMS or not directories:
+    if len(names) > MAX_PROGRAMS:
         return None
-    programs: list[Program] = []
+    found: list[Program] = []
     for name in names:
-        written = _written_here(name, parsed, command)
-        if written is None:
-            return None
-        if written:
-            programs.append(Program(kind, written[0], name))
-            continue
         native = shellscope.native_path(os.path.expanduser(name))
-        for directory in directories:
-            path = native if os.path.isabs(native) else os.path.join(directory, native)
-            text = read_program(path)
-            if text is None:
-                return None
-            programs.append(Program(kind, text, path))
-            if os.path.isabs(native):
-                break
-    return programs
+        path = native if os.path.isabs(native) else os.path.join(directories[0], native)
+        text = read_program(path)
+        if text is None:
+            return None
+        found.append(Program(kind, text, path))
+    return found
 
 
-def _written_here(
-    name: str, parsed: shellparse.ParseResult, command: shellparse.ParsedCommand
-) -> list[str] | None:
-    """Text the same command string writes to ``name``.
-
-    ``[]``: nothing before touches the file.  ``None``: something may have
-    changed it in a way that is not visible.
-    """
-    target = os.path.basename(name.replace("\\", "/")).lower()
-    for other in parsed.commands:
-        if other is command:
-            break
-        program = shellparse.basename(other.argv[0])
-        if program in _FETCHERS:
-            return None
-        if gitop.is_git_program(other.argv[0]) and any(
-            word in _CONTENT_CHANGERS for word in other.argv[1:]
-        ):
-            return None
-        targets = shellscope.redirect_targets(other.raw)
-        if any("$" in item or "`" in item for item in targets):
-            return None
-        names = [os.path.basename(item.replace("\\", "/")).lower() for item in targets]
-        if target in names:
-            same = len(targets) == 1 and targets[0] == name and other.steps == command.steps
-            if program == "cat" and len(other.heredocs) == 1 and same and ">>" not in other.raw:
-                return list(other.heredocs)
-            return None
-        mentioned = [os.path.basename(word.replace("\\", "/")).lower() for word in other.argv[1:]]
-        if target in mentioned and program in _REWRITERS:
-            return None
-        if any(char in word for word in other.argv[1:] for char in "*?") and program in _REWRITERS:
-            return None
-    return []
-
-
-_REWRITERS = frozenset(
-    "sed cp mv tee install ln rename dd truncate touch copy-item move-item rename-item"
-    " set-content add-content out-file new-item perl awk".split()
+# Programs that neither write files nor run anything: what they are combined
+# with is still the file that was read.
+_BYSTANDERS = frozenset(
+    "cd echo ls cat grep rg head tail wc sort uniq cut tr pwd true false sleep date printf"
+    " select-object select-string measure-object out-null out-string get-content get-childitem"
+    " write-output write-host where select format-table ft".split()
 )
+_BYSTANDER_GIT = frozenset("status log diff show rev-parse ls-files".split())
+
+
+def _nothing_else_runs(
+    parsed: shellparse.ParseResult, command: shellparse.ParsedCommand
+) -> bool:
+    """True when no other command of the string could change what is run."""
+    for other in parsed.commands:
+        if other.outputs:
+            names = {os.path.basename(item.replace("\\", "/")).lower() for item in other.outputs}
+            if any(
+                os.path.basename(word.replace("\\", "/")).lower() in names
+                for word in command.argv[1:]
+            ):
+                return False
+        if other is command or other in parsed.opaque:
+            continue
+        program = shellparse.basename(other.argv[0])
+        if gitop.is_git_program(other.argv[0]):
+            if len(other.argv) < 2 or other.argv[1] not in _BYSTANDER_GIT:
+                return False
+        elif program not in _BYSTANDERS:
+            return False
+    return len(parsed.opaque) == 1 or parsed.opaque[0] is command
 
 
 def read_program(path: str) -> str | None:

@@ -142,12 +142,14 @@ class ParsedCommand:
     # Aligned with argv: True where the token is only known at run time
     # ($VAR, ${VAR}, $(...), bash backticks, PowerShell @splat).
     dynamic: tuple[bool, ...] = ()
-    # Directory changes before this command, oldest first (shellscope.Step).
+    # Set by scopeparse only: directory changes before this command, oldest first.
     steps: tuple[shellscope.Step, ...] = ()
     # Commands of one pipeline share a number: data flows between them.
     pipeline: int = 0
     # Here-document bodies this command reads.
     heredocs: tuple[str, ...] = ()
+    # Output files when known exactly, None when ``raw`` has to be searched.
+    outputs: tuple[str, ...] | None = None
 
     @property
     def program(self) -> str:
@@ -185,26 +187,16 @@ def basename(token: str) -> str:
 def split_segments(
     command: str, dialect: str = DIALECT_BASH
 ) -> tuple[list[str], bool]:
-    """Split a command string on unquoted shell operators."""
-    parts, truncated = split_parts(command, dialect)
-    return [part for part, _operator, _start in parts], truncated
-
-
-def split_parts(
-    command: str, dialect: str = DIALECT_BASH
-) -> tuple[list[tuple[str, str, int]], bool]:
     """Split a command string on unquoted shell operators.
 
-    Returns ``(parts, truncated)`` with one ``(text, operator after it,
-    start index)`` per segment.  Quote state is tracked so that
+    Returns ``(segments, truncated)``.  Quote state is tracked so that
     ``echo "a;b"`` stays a single segment; command substitutions are
     returned as part of their segment (they are scanned separately).
     The escape character is the backslash in bash and the backtick in
     PowerShell, where ``echo a\\; git status`` really is two statements.
     """
     escape = "`" if dialect == DIALECT_POWERSHELL else "\\"
-    segments: list[tuple[str, str, int]] = []
-    begin = 0
+    segments: list[str] = []
     current: list[str] = []
     quote: str | None = None
     index = 0
@@ -212,6 +204,7 @@ def split_parts(
     length = len(command)
 
     while index < length:
+        shellscope.check_deadline(index)
         char = command[index]
 
         if quote:
@@ -237,22 +230,11 @@ def split_parts(
             index += 2
             continue
 
-        if char == "#" and (not current or current[-1].isspace()):
-            # A comment runs to the end of the line; "#" inside a word does not.
-            newline = command.find("\n", index)
-            index = length if newline < 0 else newline
-            continue
-
         matched = None
         for operator in OPERATORS:
             if command.startswith(operator, index):
                 matched = operator
                 break
-
-        if matched in ("&", "|") and current and current[-1] == ">":
-            matched = None
-        elif matched == "&" and command.startswith("&>", index):
-            matched = None
 
         if matched == "&" and not "".join(current).strip():
             # A leading "&" is PowerShell's call operator ("& $exe args"),
@@ -264,16 +246,15 @@ def split_parts(
             index += 1
             continue
 
-        segments.append(("".join(current), matched, begin))
+        segments.append("".join(current))
         current = []
         index += len(matched)
-        begin = index
         if len(segments) >= MAX_SEGMENTS:
             truncated = True
-            segments.append((command[index:], "", begin))
+            segments.append(command[index:])
             return segments, truncated
 
-    segments.append(("".join(current), "", begin))
+    segments.append("".join(current))
     return segments, truncated
 
 
@@ -502,6 +483,110 @@ def _strip_xargs(args: list[str]) -> tuple[list[str], list[str]]:
             continue
         index += 1
     return args[:1], args[index:]
+
+
+_BACKTICK_RE = re.compile(r"`(?P<backtick>[^`]*)`")
+
+
+def _extract_substitutions(segment: str, dialect: str = DIALECT_BASH) -> list[str]:
+    """Return bash backtick substitution bodies (PowerShell: escapes, none)."""
+    if dialect == DIALECT_POWERSHELL:
+        return []
+    found: list[str] = []
+    for match in _BACKTICK_RE.finditer(segment):
+        body = match.group("backtick") or ""
+        if body.strip():
+            found.append(body)
+    return found
+
+
+_GROUP_CLOSE = {"(": ")", "{": "}"}
+
+
+def _extract_groups(segment: str, dialect: str = DIALECT_BASH) -> list[str]:
+    """Return the top-level ``(...)`` and ``{...}`` bodies of a segment.
+
+    These run as commands: ``$(...)`` and ``@(...)`` substitutions, bash
+    sub-shells and ``{ ...; }`` groups, PowerShell script blocks
+    (``& { }``, ``Invoke-Command { }``, ``if (...) { }``) and conditions.
+    Single-quoted text is literal; ``$(...)`` inside double quotes still
+    runs and is extracted.  Nested groups are found when a returned body
+    is parsed in turn.  Unbalanced groups are skipped: the shell rejects
+    them as a syntax error, so nothing runs.
+    """
+    escape = "`" if dialect == DIALECT_POWERSHELL else "\\"
+    bodies: list[str] = []
+    index = 0
+    length = len(segment)
+    quote: str | None = None
+    while index < length:
+        shellscope.check_deadline(index)
+        char = segment[index]
+        if quote != "'" and char == escape and index + 1 < length:
+            index += 2
+            continue
+        if quote == "'":
+            if char == "'":
+                quote = None
+            index += 1
+            continue
+        if quote == '"':
+            if char == '"':
+                quote = None
+                index += 1
+                continue
+            if not segment.startswith("$(", index):
+                index += 1
+                continue
+            index += 1
+            char = "("
+        elif char in ("'", '"'):
+            quote = char
+            index += 1
+            continue
+        if char in _GROUP_CLOSE:
+            end = _matching_close(segment, index, escape)
+            if end < 0:
+                index += 1
+                continue
+            body = segment[index + 1 : end]
+            if body.strip():
+                bodies.append(body)
+            index = end + 1
+            continue
+        index += 1
+    return bodies
+
+
+def _matching_close(segment: str, start: int, escape: str) -> int:
+    """Return the index of the bracket closing ``segment[start]``, or -1."""
+    stack = [_GROUP_CLOSE[segment[start]]]
+    index = start + 1
+    quote: str | None = None
+    length = len(segment)
+    while index < length:
+        shellscope.check_deadline(index)
+        char = segment[index]
+        if quote != "'" and char == escape and index + 1 < length:
+            index += 2
+            continue
+        if quote:
+            if char == quote:
+                quote = None
+            index += 1
+            continue
+        if char in ("'", '"'):
+            quote = char
+        elif char in _GROUP_CLOSE:
+            stack.append(_GROUP_CLOSE[char])
+        elif char in (")", "}"):
+            if char != stack[-1]:
+                return -1
+            stack.pop()
+            if not stack:
+                return index
+        index += 1
+    return -1
 
 
 def _interpreter_body(argv: list[str]) -> str | None:
@@ -769,431 +854,121 @@ def _powershell_statement(
     return tokens, dynamic
 
 
-@dataclasses.dataclass
-class _Pending:
-    """A string that still has to be parsed."""
-
-    text: str
-    depth: int
-    from_substitution: bool
-    dialect: str
-    steps: list[shellscope.Step]
-    variables: shellscope.Variables | None
-    pipeline: int
-    # Program source: its commands count, its syntax errors mean nothing.
-    is_code: bool = False
-    # Program source read as if it were shell: whatever is found counts, but
-    # nothing is lost when it is not read to the end.
-    is_guess: bool = False
-
-
-_CODE_PROGRAMS = frozenset(
-    {"python", "python3", "python.exe", "node", "node.exe", "perl", "ruby", "php"}
-)
-_RUNS_FILES = frozenset({"source", ".", "eval", "xargs", "chmod", "ssh", "wsl", "su", "parallel"})
-_WORKDIR_PARAMETERS = frozenset({"-wd", "-workingdirectory", "--cd", "--chdir"})
-
-
 def parse(command: str, dialect: str = DIALECT_BASH) -> ParseResult:
     """Parse a command string into commands plus explicit unknowns.
 
     ``dialect`` is the shell that will run the string: ``"bash"`` (also used
     for sh/cmd) or ``"powershell"``.
     """
+    unknown_reasons: list[str] = []
     if not isinstance(command, str) or not command.strip():
-        return ParseResult(commands=[], unknown_reasons=[])
-    return _Parser().run(command, dialect)
+        return ParseResult(commands=[], unknown_reasons=unknown_reasons)
 
+    truncated = False
+    if len(command) > MAX_COMMAND_CHARS:
+        unknown_reasons.append("COMMAND_TOO_LONG_TRUNCATED")
+        command = command[:MAX_COMMAND_CHARS]
+        truncated = True
 
-def parse_code(code: str) -> ParseResult:
-    """Commands a program text may run, judged like an inline ``-c`` body."""
-    return _Parser().run_code(code)
+    commands: list[ParsedCommand] = []
+    pending: list[tuple[str, int, bool, str]] = [(command, 0, False, dialect)]
+    seen = 0
 
-
-def opaque_reason(command: ParsedCommand) -> str:
-    return "INTERPRETER_WITHOUT_COMMAND_FLAG:%s" % basename(command.argv[0])
-
-
-class _Parser:
-    def __init__(self) -> None:
-        self.commands: list[ParsedCommand] = []
-        self.unknown_reasons: list[str] = []
-        self.truncated = False
-        self.pending: list[_Pending] = []
-        self.pipelines = 0
-        self.opaque: list[ParsedCommand] = []
-        self.guesses: list[_Pending] = []
-
-    def run(self, command: str, dialect: str) -> ParseResult:
-        if len(command) > MAX_COMMAND_CHARS:
-            self.unknown_reasons.append("COMMAND_TOO_LONG_TRUNCATED")
-            command = command[:MAX_COMMAND_CHARS]
-            self.truncated = True
-        self.pending.append(_Pending(command, 0, False, dialect, [], None, 0))
-        return self._drain()
-
-    def run_code(self, code: str) -> ParseResult:
-        if len(code) > MAX_COMMAND_CHARS * 3:
-            return ParseResult([], ["COMMAND_TOO_LONG_TRUNCATED"], truncated=True)
-        self._nest_code(code, _Pending("", 0, False, DIALECT_BASH, [], None, 0), [])
-        return self._drain()
-
-    def _drain(self) -> ParseResult:
-        seen = 0
-        while self.pending:
-            item = self.pending.pop(0)
-            if seen >= MAX_SEGMENTS:
-                self.unknown_reasons.append("SEGMENT_LIMIT_REACHED")
-                self.truncated = True
-                break
-            seen += 1
-            self._parse_text(item)
-        for seen, item in enumerate(self.guesses):
-            if seen >= MAX_SEGMENTS:
-                break
-            self._parse_text(item)
-        if self.truncated:
-            self.unknown_reasons.append("PARSE_TRUNCATED")
-        return ParseResult(
-            commands=self.commands,
-            unknown_reasons=self.unknown_reasons,
-            truncated=self.truncated,
-            opaque=self.opaque,
-        )
-
-    def _unknown(self, reason: str, *, is_code: bool) -> None:
-        if not is_code:
-            self.unknown_reasons.append(reason)
-
-    def _nest(
-        self,
-        body: str,
-        parent: _Pending,
-        *,
-        dialect: str,
-        steps: list[shellscope.Step],
-        variables: shellscope.Variables | None,
-        from_substitution: bool = False,
-        is_code: bool = False,
-        is_guess: bool = False,
-    ) -> None:
-        if not body.strip():
-            return
-        is_code = is_code or parent.is_code
-        is_guess = is_guess or parent.is_guess
-        if parent.depth + 1 > MAX_NESTING_DEPTH:
-            self._unknown("NESTING_DEPTH_EXCEEDED", is_code=is_guess)
-            return
-        self.pipelines += 1
-        (self.guesses if is_guess else self.pending).append(
-            _Pending(
-                body,
-                parent.depth + 1,
-                from_substitution,
-                dialect,
-                list(steps),
-                variables,
-                self.pipelines,
-                is_code,
-                is_guess,
-            )
-        )
-
-    def _parse_text(self, item: _Pending) -> None:
-        powershell = item.dialect == DIALECT_POWERSHELL
-        text = item.text
-        heredocs: list[shellscope.Heredoc] = []
-        if not powershell and not item.is_code:
-            text, heredocs = shellscope.extract_heredocs(text)
-        variables = item.variables
-        if variables is None:
-            variables = shellscope.Variables.for_text(text, powershell=powershell)
-        spans = shellscope.find_spans(text, powershell=powershell)
-        # A bash sub-shell is parsed on its own; splitting it here as well would
-        # judge its commands a second time, without its own directory changes.
-        masked = shellscope.mask(text, spans, "`" if powershell else "(`")
-        parts, was_truncated = split_parts(masked, item.dialect)
-        if was_truncated:
-            self.truncated = self.truncated or not item.is_code
-            self._unknown("SEGMENT_LIMIT_REACHED", is_code=item.is_code)
-
-        steps = list(item.steps)
-        previous = ""
-        self.pipelines += 1
-        position = 0
-        runs_files = heredocs and self._runs_files(masked, item.dialect)
-        for part, operator, start in parts:
-            end = start + len(part)
-            # The masked text only serves to find the boundaries.
-            position = end
-            if previous not in ("|", "|&"):
-                self.pipelines += 1
-            if previous not in ("&&", "|", "|&"):
-                if previous != "||":
-                    steps = shellscope.settle(steps)
-                variables.end_chain()
-            inner = [span for span in spans if start <= span.start < max(end, start + 1)]
-            docs = [doc for doc in heredocs if start <= doc.position < max(end, start + 1)]
-            before = list(steps)
-            for expanded in variables.expansions(part):
-                step = self._parse_part(
-                    expanded, item, variables, before, docs, conditional=previous == "||"
-                )
-                if step is None:
-                    continue
-                uncertain = previous == "||" or operator in ("|", "|&", "&")
-                steps.append(step if not uncertain else shellscope.loosen([step])[0])
-            for span in inner:
-                body_steps = list(before)
-                if span.opener == "{" or powershell:
-                    # Function bodies, groups and script blocks share the
-                    # directory of the text around them.
-                    steps.extend(self._leaked_steps(span.body, item.dialect))
-                self._nest(
-                    span.body,
-                    item,
-                    dialect=item.dialect,
-                    steps=body_steps,
-                    variables=variables.child(),
-                    from_substitution=True,
-                )
-            for doc in docs:
-                if doc.expands:
-                    for span in shellscope.find_spans(
-                        doc.body.replace("'", " ").replace('"', " "), powershell=False
-                    ):
-                        dollar = span.opener == "(" and doc.body[span.start - 1 : span.start] == "$"
-                        if dollar or span.opener == "`":
-                            self._nest(
-                                doc.body[span.start + 1 : span.end],
-                                item,
-                                dialect=DIALECT_BASH,
-                                steps=before,
-                                variables=variables.child(),
-                                from_substitution=True,
-                            )
-                if runs_files:
-                    # The text may be a script that a later command executes.
-                    self._nest(
-                        doc.body, item, dialect=DIALECT_BASH, steps=before, variables=None
-                    )
-            tokens = tokenize(part, item.dialect)
-            variables.note_segment(
-                part,
-                tokens,
-                certain=previous not in ("||", "|", "|&")
-                and operator not in ("|", "|&", "&")
-                and not (tokens and tokens[0].lower() in _LEADING_KEYWORDS),
-                chained=previous == "&&",
-            )
-            previous = operator
-        del position
-
-    def _runs_files(self, text: str, dialect: str) -> bool:
-        """True when some command may execute a file this string wrote."""
-        for part, _operator, _start in split_parts(text, dialect)[0]:
-            tokens, _ = strip_wrappers(tokenize(part, dialect))
-            if not tokens:
-                continue
-            head = basename(tokens[0])
-            if head in _RUNS_FILES or part.strip().startswith((". ", "source ")):
-                return True
-            if head in _INTERPRETER_PROGRAMS:
-                if head not in _CODE_PROGRAMS:
-                    return True
-                continue
-            if ("/" in tokens[0] or "\\" in tokens[0] or tokens[0].startswith("$")) and not (
-                head in _GIT_HEADS
-            ):
-                return True
-        return False
-
-    def _leaked_steps(self, body: str, dialect: str) -> list[shellscope.Step]:
-        """Directory changes inside a block that stay in effect after it."""
-        found: list[shellscope.Step] = []
-        for part, _operator, _start in split_parts(body.replace("{", ";").replace("}", ";"), dialect)[0]:
-            marked = tokenize_marked(part.replace("(", " ").replace(")", " "), dialect)
-            argv = [token for token, _ in marked]
-            tokens, _ = strip_wrappers(argv)
-            if not tokens:
-                continue
-            dynamic = [flag for _, flag in marked][len(argv) - len(tokens) :]
-            step = shellscope.directory_step(
-                tokens, dynamic, kind=shellscope.STEP_MAYBE, program=basename(tokens[0])
-            )
-            if step is not None:
-                found.append(step)
-        return found
-
-    def _parse_part(
-        self,
-        part: str,
-        item: _Pending,
-        variables: shellscope.Variables,
-        steps: list[shellscope.Step],
-        docs: list[shellscope.Heredoc],
-        *,
-        conditional: bool,
-    ) -> shellscope.Step | None:
-        """Parse one command; returns the directory change it performs."""
-        current = item.dialect
-        marked = tokenize_marked(part, current)
-        raw = [token for token, _ in marked]
-        tokens, assignments = strip_wrappers(raw)
-        # strip_wrappers only removes leading tokens: re-align the flags.
-        dynamic = [flag for _, flag in marked][len(raw) - len(tokens) :]
-        if (
-            tokens
-            and current == DIALECT_POWERSHELL
-            and tokens[0].startswith("$")
-            and not (raw and raw[0] in ("&", "."))
-        ):
-            tokens, dynamic = _powershell_statement(tokens, dynamic)
-            if tokens:
-                stripped, more = strip_wrappers(tokens)
-                dynamic = dynamic[len(tokens) - len(stripped) :]
-                tokens = stripped
-                assignments.extend(more)
-        if not tokens:
-            return None
-        head = basename(tokens[0])
-        if any(_is_workdir_flag(raw, index) for index in range(len(raw) - len(tokens))):
-            steps = [*steps, (shellscope.STEP_UNKNOWN, "")]
-        if any(key == "CDPATH" for key, _ in assignments):
-            steps = [*steps, (shellscope.STEP_UNKNOWN, "")]
-        parsed_command = ParsedCommand(
-            argv=tuple(tokens),
-            raw=part.strip(),
-            nested_depth=item.depth,
-            from_substitution=item.from_substitution,
-            env_assignments=tuple(assignments),
-            dynamic=tuple(dynamic),
-            steps=tuple(steps),
-            pipeline=self.pipelines,
-            heredocs=tuple(doc.body for doc in docs),
-        )
-        kind = shellscope.STEP_SURE
-        if conditional or (raw and raw[0].lower() in _LEADING_KEYWORDS):
-            kind = shellscope.STEP_MAYBE
-        step = shellscope.directory_step(list(tokens), list(dynamic), kind=kind, program=head)
-        if step is not None:
-            self.commands.append(parsed_command)
-            return step
-        if head in _INTERPRETER_PROGRAMS:
-            self._parse_interpreter(parsed_command, head, item, steps, docs)
-            return None
-        if head in _INVOKE_EXPRESSION:
-            self.commands.append(parsed_command)
-            body = _invoke_expression_body(tokens)
-            if body is None or any(dynamic[1:]):
-                # Piped input or a string built from variables.
-                self._unknown("INVOKE_EXPRESSION_INPUT_NOT_VISIBLE", is_code=item.is_code)
-                return (shellscope.STEP_UNKNOWN, "")
-            self._nest(
-                body, item, dialect=DIALECT_POWERSHELL, steps=steps, variables=variables.child()
-            )
-            leaked = self._leaked_steps(body, DIALECT_POWERSHELL)
-            return leaked[0] if len(leaked) == 1 else (
-                (shellscope.STEP_UNKNOWN, "") if leaked else None
-            )
-        if head in _START_PROCESS:
-            self.commands.append(parsed_command)
-            body = _start_process_body(tokens)
-            if body is None or body.startswith(("$", "(", "@")):
-                self._unknown("START_PROCESS_TARGET_NOT_RESOLVED", is_code=item.is_code)
-                return None
-            if any(token.lower().startswith("-wo") for token in tokens):
-                steps = [*steps, (shellscope.STEP_UNKNOWN, "")]
-            # The argument list reaches the program as plain words.
-            self._nest(body, item, dialect=DIALECT_BASH, steps=steps, variables=None)
-            return None
-        if _indirect_program(raw, tokens, current):
-            self._unknown("INDIRECT_PROGRAM_NAME:%s" % tokens[0][:40], is_code=item.is_code)
-            return None
-        self.commands.append(parsed_command)
-        if head in ("ssh", "wsl", "su", "eval"):
-            for doc in docs:
-                self._nest(doc.body, item, dialect=DIALECT_BASH, steps=steps, variables=None)
-        return None
-
-    def _parse_interpreter(
-        self,
-        command: ParsedCommand,
-        head: str,
-        item: _Pending,
-        steps: list[shellscope.Step],
-        docs: list[shellscope.Heredoc],
-    ) -> None:
-        self.commands.append(command)
-        tokens, dynamic = list(command.argv), list(command.dynamic)
-        if any(token.lower() in _WORKDIR_PARAMETERS for token in tokens[1:]):
-            steps = [*steps, (shellscope.STEP_UNKNOWN, "")]
-        if head in _POWERSHELL_PROGRAMS:
-            body, reason = _powershell_body(tokens, dynamic)
-            body_dialect = DIALECT_POWERSHELL
+    def nest(body: str, depth: int, from_sub: bool, body_dialect: str) -> None:
+        if depth + 1 <= MAX_NESTING_DEPTH:
+            pending.append((body, depth + 1, from_sub, body_dialect))
         else:
-            body, reason = _interpreter_body(tokens), None
-            body_dialect = DIALECT_BASH
-        is_code = head in _CODE_PROGRAMS
-        for doc in docs:
-            if is_code:
-                self._nest_code(doc.body, item, steps)
-            else:
-                self._nest(doc.body, item, dialect=body_dialect, steps=steps, variables=None)
-        if body is None:
-            if reason is None and _prints_information_only(tokens):
-                return
-            if reason is None and not item.is_code:
-                self.opaque.append(command)
-            self._unknown(reason or opaque_reason(command), is_code=item.is_code)
-            return
-        if is_code:
-            self._nest_code(body, item, steps)
-            return
-        self._nest(body, item, dialect=body_dialect, steps=steps, variables=None)
+            unknown_reasons.append("NESTING_DEPTH_EXCEEDED")
 
-    def _nest_code(
-        self, code: str, item: _Pending, steps: list[shellscope.Step]
-    ) -> None:
-        """Queue what a program text might run.
+    while pending:
+        shellscope.check_deadline(0)
+        segment, depth, from_sub, current = pending.pop(0)
+        if seen >= MAX_SEGMENTS:
+            unknown_reasons.append("SEGMENT_LIMIT_REACHED")
+            truncated = True
+            break
+        seen += 1
 
-        The program may change directory before it runs a command, so the
-        directory of anything found in it is unknown if it says so.
-        """
-        if re.search(r"chdir|\bcwd\b|workingdirectory", code, re.IGNORECASE):
-            steps = [*steps, (shellscope.STEP_UNKNOWN, "")]
-        self._nest(
-            code,
-            item,
-            dialect=DIALECT_BASH,
-            steps=steps,
-            variables=None,
-            is_code=True,
-            is_guess=True,
-        )
-        literals, complete = shellscope.code_commands(code)
-        if not complete:
-            self.unknown_reasons.append("CODE_NOT_FULLY_SCANNED")
-            self.truncated = True
-        for literal in literals:
-            self._nest(
-                literal, item, dialect=DIALECT_BASH, steps=steps, variables=None, is_code=True
+        for substitution in _extract_substitutions(segment, current):
+            nest(substitution, depth, True, current)
+        for group in _extract_groups(segment, current):
+            nest(group, depth, True, current)
+
+        segments, was_truncated = split_segments(segment, current)
+        if was_truncated:
+            truncated = True
+            unknown_reasons.append("SEGMENT_LIMIT_REACHED")
+
+        for part in segments:
+            marked = tokenize_marked(part, current)
+            raw = [token for token, _ in marked]
+            tokens, assignments = strip_wrappers(raw)
+            # strip_wrappers only removes leading tokens: re-align the flags.
+            dynamic = [flag for _, flag in marked][len(raw) - len(tokens) :]
+            if (
+                tokens
+                and current == DIALECT_POWERSHELL
+                and tokens[0].startswith("$")
+                and not (raw and raw[0] in ("&", "."))
+            ):
+                tokens, dynamic = _powershell_statement(tokens, dynamic)
+                if tokens:
+                    stripped, more = strip_wrappers(tokens)
+                    dynamic = dynamic[len(tokens) - len(stripped) :]
+                    tokens = stripped
+                    assignments.extend(more)
+            if not tokens:
+                continue
+            parsed_command = ParsedCommand(
+                argv=tuple(tokens),
+                raw=part.strip(),
+                nested_depth=depth,
+                from_substitution=from_sub,
+                env_assignments=tuple(assignments),
+                dynamic=tuple(dynamic),
             )
+            head = basename(tokens[0])
+            if head in _INTERPRETER_PROGRAMS:
+                commands.append(parsed_command)
+                if head in _POWERSHELL_PROGRAMS:
+                    body, reason = _powershell_body(tokens, dynamic)
+                    body_dialect = DIALECT_POWERSHELL
+                else:
+                    body, reason = _interpreter_body(tokens), None
+                    body_dialect = DIALECT_BASH
+                if body is None:
+                    unknown_reasons.append(
+                        reason or "INTERPRETER_WITHOUT_COMMAND_FLAG:%s" % head
+                    )
+                    continue
+                nest(body, depth, False, body_dialect)
+                continue
+            if head in _INVOKE_EXPRESSION:
+                commands.append(parsed_command)
+                body = _invoke_expression_body(tokens)
+                if body is None or any(dynamic[1:]):
+                    # Piped input or a string built from variables.
+                    unknown_reasons.append("INVOKE_EXPRESSION_INPUT_NOT_VISIBLE")
+                    continue
+                nest(body, depth, False, DIALECT_POWERSHELL)
+                continue
+            if head in _START_PROCESS:
+                commands.append(parsed_command)
+                body = _start_process_body(tokens)
+                if body is None or body.startswith(("$", "(", "@")):
+                    unknown_reasons.append("START_PROCESS_TARGET_NOT_RESOLVED")
+                    continue
+                # The argument list reaches the program as plain words.
+                nest(body, depth, False, DIALECT_BASH)
+                continue
+            if _indirect_program(raw, tokens, current):
+                unknown_reasons.append("INDIRECT_PROGRAM_NAME:%s" % tokens[0][:40])
+                continue
+            commands.append(parsed_command)
 
+    if truncated:
+        unknown_reasons.append("PARSE_TRUNCATED")
 
-_GIT_HEADS = frozenset({"git", "git.exe", "git.cmd"})
-
-
-def _is_workdir_flag(raw: list[str], index: int) -> bool:
-    """``env -C dir`` / ``sudo -D dir``: the wrapper changes the directory."""
-    token = raw[index]
-    return token in ("-C", "-D", "--chdir") or token.startswith(("--chdir=", "--directory="))
-
-
-def _prints_information_only(tokens: list[str]) -> bool:
-    """``node --version``, ``python -V``: the interpreter runs no program."""
-    if len(tokens) != 2:
-        return False
-    return tokens[1] in ("--version", "-V", "--help") or (
-        tokens[1] == "-v" and basename(tokens[0]) in ("node", "node.exe", "php")
+    return ParseResult(
+        commands=commands, unknown_reasons=unknown_reasons, truncated=truncated
     )

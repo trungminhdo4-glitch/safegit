@@ -14,7 +14,7 @@ from unittest import mock
 SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
 sys.path.insert(0, SRC)
 
-from safegit import engine, gitstate, policy, proc, programs, shellparse, shellscope  # noqa: E402
+from safegit import engine, gitstate, policy, proc, programs, scopeparse, shellscope  # noqa: E402
 from safegit.verdicts import ALLOW, DENY, REQUIRE_OWNER  # noqa: E402
 
 TOKEN = "k = 'gh" + "p_" + "aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW3xY5'"
@@ -126,12 +126,18 @@ class DirectoryTests(RepoCase):
     def test_the_directory_left_behind_does_not_block(self) -> None:
         for command in (
             "cd ../clean && git checkout -- a",
-            "cd ../clean; git checkout -- a",
-            "D=../clean; cd $D && git checkout -- a",
-            "(cd ../dirty && git status); cd ../clean && git checkout -- a",
+            "cd ../clean && git checkout -- a # comment",
+            "echo start; cd ../clean && git status && git checkout -- a 2>&1 | tail -3",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.verdict(command, cwd="dirty"), ALLOW)
+        # Not certain that the cd took place: both directories count.
+        for command in (
+            "cd ../clean; git checkout -- a",
+            "D=../clean; cd $D && git checkout -- a",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.verdict(command, cwd="dirty"), ALLOW)
 
     def test_secret_scan_and_push_follow_the_directory(self) -> None:
         self.write("dirty/leak.py", TOKEN + "\n")
@@ -158,6 +164,155 @@ class DirectoryTests(RepoCase):
         posix = "/" + drive[0].lower() + rest.replace("\\", "/")
         self.assertNotEqual(self.verdict("cd '%s' && git checkout -- a" % posix), ALLOW)
         self.assertNotEqual(self.verdict("git -C '%s' checkout -- a" % posix), ALLOW)
+
+
+class ReviewFindings(RepoCase):
+    """Independent review of the first version: understanding must not loosen."""
+
+    R = "git checkout -- a"
+
+    def test_a_cd_that_never_ran(self) -> None:
+        for command in (
+            "false && cd ../clean; R",
+            "[ -n '' ] && cd ../clean; R",
+            "false && cd ../clean || R",
+            "if false; then\n echo x\n cd ../clean\nfi\nR",
+            "f() {\n cd ../clean\n}\nR",
+            "{ true; cd ../clean; } | cat; R",
+            "cd ../clean extra; R",
+            "cd ..\\clean; R",
+            "cd ../clean >/nope/x; R",
+            "Set-Location ../clean; R",
+            "env cd ../clean; R",
+            "timeout 5 cd ../clean && R",
+            "pushd -n ../clean; R",
+            "cd ../clean & R",
+            "cd ../clean | cat; R",
+            "cd ../clean\nR",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.verdict(command.replace("R", self.R), cwd="dirty"), ALLOW)
+        for command in (
+            "if ($false) {\n cd ../clean\n}\nR",
+            "cd ../clean -WhatIf; R",
+            "try { cd ../clean } catch {}; R",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(
+                    self.verdict(command.replace("R", self.R), cwd="dirty", tool="PowerShell"), ALLOW
+                )
+
+    def test_text_that_only_looks_like_data(self) -> None:
+        for command in (
+            "echo hi # <<EOF\nH\nEOF",
+            "echo $((1<<x))\nH\nx",
+            "echo ${a:-<<EOF}\nH\nEOF",
+            'cat <<E"OF"\nfoo\nEOF\nH\nE',
+            "cat <<EOF+\nfoo\nEOF+\nH",
+            "bash.exe <<'EOF'\nH\nEOF",
+            "cat <<'EOF' | bash.exe\nH\nEOF",
+            "{ . /dev/stdin; } <<'EOF'\nH\nEOF",
+            "xargs env <<'EOF'\nH\nEOF",
+            "cat > x.sh <<'EOF'\nH\nEOF\nif true; then . ./x.sh; fi",
+            "cat > x.sh <<'EOF'\nH\nEOF\ntrap '. ./x.sh' EXIT",
+            "cat > x.sh <<'EOF'\nH\nEOF\nmake",
+            "cat <<EOF\n${x:-$(H)}\nEOF",
+            "case x in x) H;; esac",
+            "bash.exe -c 'H'",
+            "eval 'H'",
+            "2>/dev/null H",
+            "find . -name a -exec H ';'",
+            "git.cmd reset --hard",
+            "python3.12 -c \"import os; os.system('H')\"",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.verdict(command.replace("H", "git reset --hard")), ALLOW)
+        self.assertNotEqual(
+            self.verdict("git commit -m @'\ndon't\n'@; git reset --hard", tool="PowerShell"), ALLOW
+        )
+
+    def test_values_that_changed_meanwhile(self) -> None:
+        for command in (
+            "D=.; IFS= read -r D <<< ../dirty; git -C \"$D\" checkout -- a",
+            "D=.; D[0]=../dirty; git -C \"$D\" checkout -- a",
+            "D=.; trap 'D=../dirty' DEBUG; git -C \"$D\" checkout -- a",
+            "D=.; for i in 1 2; do git -C \"$D\" checkout -- a; D=../dirty; done",
+            "read D <<< '. branch -D work'; git -C $D log \"$D\"",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.verdict(command), ALLOW)
+
+    def test_writes(self) -> None:
+        for command in (
+            "sed --in s/a/b/ .env",
+            "sed '1e rm -f .env' a",
+            "sed -n 's/a/b/pw .env' a",
+            "sed -n 'w.env' a",
+            "export P=.env; python -c 'import os;open(os.environ[\"P\"],\"w\")'",
+            "CDPATH=.git; cd hooks; rm x",
+            "env -C.git rm config",
+            "gzip -f .env 2>/dev/null",
+            "npx prettier --write .github/workflows/ci.yml 2>&1",
+            "git apply --stat --appl p.patch",
+            "git -C .claude mv settings.json s2.json",
+            "git mv .github gh",
+            "rm -rf .github",
+            "D=./; rm $D.git/config",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.verdict(command), ALLOW)
+        self.assertNotEqual(self.verdict("Write-Output hi\\> .env", tool="PowerShell"), ALLOW)
+
+    def test_unanswered_probe_is_not_an_absent_branch(self) -> None:
+        git(self.clean, "branch", "unmerged")
+        state = gitstate.probe(self.clean)
+        with mock.patch.object(gitstate, "run_git", return_value=(-4, "", "budget")):
+            self.assertTrue(gitstate.branch_exists(state, "unmerged"))
+            self.assertEqual(gitstate.resolve_path_or_ref(state, "unmerged"), "unknown")
+            self.assertFalse(gitstate.probe(self.dirty, cache=None).available)
+
+    def test_pathological_text_is_bounded_and_blocked(self) -> None:
+        for command in (
+            "git reset --hard; echo $( true #" + '"$(' * 40 + "\n)",
+            "git reset --hard" + "\n" * 31000 + "true",
+            "git reset --hard;" + ";".join("V%d=x" % n for n in range(6000)) + ";$zz",
+            "git reset --hard; " + "(" * 20000,
+            "git reset --hard; " + '"$(' * 3000,
+        ):
+            with self.subTest(command=command[:40]):
+                started = time.monotonic()
+                self.assertNotEqual(self.verdict(command), ALLOW)
+                self.assertLess(time.monotonic() - started, 10)
+
+    def test_inspect_reads_what_runs(self) -> None:
+        self.write("clean/ok.py", "print(1)\n")
+        self.write("clean/bad.py", "import os\nos.system('git reset --hard')\n")
+        self.write("clean/split.py", "run(['git', 'reset', # c\n '--hard'])\n")
+        self.write("clean/value.py", "run(['git', mode])\n")
+        self.write("clean/pem.py", "open('server.pem', 'w')\n")
+        self.write("clean/args.sh", 'rm "$1"\n')
+        for command in (
+            "(cp bad.py ok.py); python ok.py",
+            "cp bad.py ok.py; python ok.py",
+            "python - <<'EOF' < bad.py\nprint(1)\nEOF",
+            "cat bad.py | python -",
+            "export BASH_ENV=bad.sh; bash args.sh",
+            "node --test --require=./bad.js",
+            "python(){ . bad.sh; }; python ok.py",
+            "python -m pylint --init-hook 'import os'",
+            "python -m pytest -p 'git reset --hard'",
+            "python split.py",
+            "python value.py",
+            "python pem.py",
+            "bash args.sh .env",
+            "python ok.py > ok.py",
+            "git checkout x -- ok.py && python ok.py",
+            "npm run gen && python ok.py",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(
+                    self.verdict(command, document={"opaque_programs": "inspect"}), ALLOW
+                )
 
 
 class BoundedProbeTests(RepoCase):
@@ -331,7 +486,7 @@ class InspectTests(RepoCase):
     def test_ordinary_programs_run(self) -> None:
         self.write("clean/tool.py", "import sys\nprint(sys.argv)\n")
         self.write("clean/a.mjs", "console.log(process.env.HOME)\n")
-        self.write("clean/build.sh", "set -e\nmkdir -p out\ngit status --short\necho done > out/x\n")
+        self.write("clean/build.sh", "#!/bin/bash\nset -e\n# it's a build\nmkdir -p out\ngit status --short\necho done > out/x\n")
         for command in (
             "python tool.py --flag",
             "python -B ./sub/../tool.py",
@@ -341,8 +496,6 @@ class InspectTests(RepoCase):
             "bash build.sh",
             "python -m pytest -q",
             "python -m unittest discover -s tests",
-            "cat > t.py <<'EOF'\nprint(1)\nEOF\npython t.py",
-            "python - <<'EOF'\nprint(1)\nEOF",
         ):
             with self.subTest(command=command):
                 decision = decide(self.clean, command, document=self.INSPECT)
@@ -398,7 +551,7 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(shellscope.extract_heredocs(text), (text, []))
 
     def test_subshell_commands_are_seen_once(self) -> None:
-        parsed = shellparse.parse("(cd x && git status); git log")
+        parsed = scopeparse.parse("(cd x && git status); git log")
         found = [command.argv for command in parsed.commands if command.argv[0] == "git"]
         self.assertEqual(found, [("git", "log"), ("git", "status")])
 
