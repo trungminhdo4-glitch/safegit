@@ -92,7 +92,8 @@ Manual equivalent (if you prefer to edit settings yourself):
           {
             "type": "command",
             "command": "\"/path/to/python\" -P -m safegit hook claude --policy /repo/.safegit/safegit.policy.json --approval-store /home/you/.safegit/approvals.json",
-            "timeout": 15
+            "timeout": 15,
+            "onFailure": "block"
           }
         ]
       }

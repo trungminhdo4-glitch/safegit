@@ -6,8 +6,30 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Security
+
+* A git command after `cd X &&` (also `pushd`, `Set-Location`, sub-shells, blocks,
+  loops, literal variables) was judged in the hook's directory instead of `X`:
+  local changes, staged secrets and protected branches of `X` were not looked at.
+* A hanging clean filter kept the hook running for as long as it slept, past the
+  host timeout. A timeout now ends the process tree, and all git calls of one
+  decision share one budget.
+* `safegit install claude` writes `"onFailure": "block"`.
+* UNC paths that only appear in a command are no longer resolved.
+
+### Changed
+
+* Here-document bodies, single-quoted backticks, comments and string literals in
+  program text are no longer read as commands; `2>&1` and `/dev/null` are not
+  writes; guarded-path anchors match path components only (`.git`, not
+  `.gitignore`; `.env`, not `process.env`).
+* `git mv` without `--force`, `git branch NAME`, `branch --show-current`,
+  `bundle verify`, `apply --check` and a few more harmless forms are classified.
+
 ### Added
 
+* Opt-in policy key `opaque_programs: inspect` (default `escalate`).
+* `safegit audit --friction`: why commands were blocked, from receipts only.
 * `safegit audit --verdict ALLOW|DENY|REQUIRE_OWNER|UNKNOWN` filters both
   tail output and whole-log summaries, in text or JSON.
 * `sim/`: isolated git simulator (temp repos, local bare remotes, runtime-generated

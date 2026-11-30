@@ -16,6 +16,7 @@ from . import (
     __version__,
     approvals,
     engine,
+    friction,
     gitop,
     gitstate,
 )
@@ -658,6 +659,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
             cwd=cwd,
             repo_root=gitstate.find_repo_root(cwd, git_executable=args.git or "git"),
         )
+    if args.friction:
+        report = friction.analyse(path)
+        if args.json:
+            _print_json(report.to_dict())
+        else:
+            sys.stdout.write(friction.render(report))
+        return 0
     if args.summary:
         summary = receipt_module.summarize_audit(path, verdict=args.verdict)
         if args.json:
@@ -1001,6 +1009,9 @@ def _install_claude(args: argparse.Namespace, cwd: str) -> int:
                             "type": "command",
                             "command": entry_command,
                             "timeout": args.hook_timeout or CLAUDE_HOOK_TIMEOUT_SECONDS,
+                            # Claude Code >= 2.1.295; without it a hook that
+                            # crashes or times out does not block the call.
+                            "onFailure": "block",
                         }
                     ],
                 }
@@ -1323,6 +1334,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit = sub.add_parser("audit", help="read the decision audit log")
     p_audit.add_argument("--tail", type=int, default=20)
     p_audit.add_argument("--summary", action="store_true")
+    p_audit.add_argument(
+        "--friction", action="store_true", help="why commands were blocked, from receipts only"
+    )
     p_audit.add_argument("--verdict", choices=VERDICTS, help="only include this decision verdict")
     p_audit.add_argument("--path")
     p_audit.add_argument("--cwd")

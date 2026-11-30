@@ -13,10 +13,10 @@ hidden in a footnote of the README.
    is not guarded. There is no OS-level access control, no container, no ACL.
 2. **A host that ignores the exit code cannot be helped.** OpenCode's plugin
    throws (fail-closed by construction). Claude Code blocks on exit 2, but a
-   hook that *fails to start* or *times out* is a non-blocking error there. The
-   internal probe budget (6 s) is far below the installed timeout (15 s), but a
-   sufficiently slow machine or a pathological repository can still exceed any
-   budget. That failure mode is a deliberate escalation, not an allow.
+   hook that *fails to start* or *times out* is a non-blocking error there unless
+   the entry says `"onFailure": "block"` (Claude Code 2.1.295 and later; written
+   by `safegit install claude`). Older versions stay fail-open. All git calls of
+   one decision share a 6 s budget and a timeout ends the whole process tree.
 3. **A live Claude Code end-to-end test was not performed** (no free execution
    path; a live model call costs money or quota). The hook protocol was
    verified against the official documentation and by executing the hook
@@ -32,17 +32,22 @@ hidden in a footnote of the README.
 
 ## Classification
 
-6. **Opaque indirection is reported, not understood.** `python run.py`,
-   `./deploy.sh`, `make release`, a `pip` script or an MCP tool that performs
-   git operations internally is out of scope by default (escalated to
-   `UNKNOWN` in the `strict` profile and in hook mode when the tool itself is
-   opaque). SafeGit does not read scripts to find out what they do.
+6. **Opaque indirection is reported, not understood.** `./deploy.sh`, `make
+   release`, `npm test`, a `pip` script or an MCP tool that performs git
+   operations internally is out of scope. An interpreter that is given a file
+   (`python run.py`) escalates to `UNKNOWN`, or is read first with
+   `opaque_programs: inspect`. Reading is not proof: imports, generated code,
+   encoded strings and a file changed after the decision are not seen.
 7. **Shell semantics are approximated.** The tokeniser handles quoting,
    escaping, chaining, command substitution and the common interpreter
    wrappers. It does not implement a full shell grammar: exotic constructs
    (arrays, heredocs with expansion, process substitution, `eval`, backslash
    line continuation in the middle of a word) can defeat it. Unknown or
    unparseable input becomes `UNKNOWN`; it does not become `ALLOW`.
+7a. **Directories are followed as far as the text shows them.** `cd`, `pushd`,
+   `Set-Location`, `git -C`, literal variables and literal `for` lists are
+   resolved; every other target makes state-dependent commands escalate. A
+   directory change inside a sourced file or a program is not seen.
 8. **Aliases and functions.** `alias gs='git status'` or a shell function
    named `git` is not resolved from a command string. A command invoked
    through an alias is not recognised as git.

@@ -31,7 +31,7 @@ class TreeProcess:
         if os.name != "nt":
             kwargs.setdefault("start_new_session", True)
         self._job: int | None = None
-        self.popen: subprocess.Popen[bytes] = subprocess.Popen(command, **kwargs)
+        self.popen: Any = subprocess.Popen(command, **kwargs)
         if os.name == "nt":
             self._job = _assign_job(self.popen)
 
