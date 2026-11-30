@@ -19,7 +19,7 @@ from collections.abc import Iterator, Sequence
 from typing import IO
 
 from . import gitstate
-from .sequence import ADD_ALL, ADD_TRACKED, CommitContent, PendingAdd
+from .sequence import ADD_TRACKED, CommitContent, PendingAdd
 
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
@@ -56,13 +56,18 @@ _PIECE_OVERLAP = 300
 
 SCAN_FAILED = "SECRET_CONTENT_SCAN_FAILED"
 SCAN_TRUNCATED = "SECRET_CONTENT_SCAN_TRUNCATED"
-INCOMPLETE = frozenset({SCAN_FAILED, SCAN_TRUNCATED})
+# A pathspec matched nothing yet and the tree holds credential-shaped content.
+SCAN_UNMATCHED = "SECRET_CONTENT_SCAN_UNMATCHED_PATHSPEC"
+INCOMPLETE = frozenset({SCAN_FAILED, SCAN_TRUNCATED, SCAN_UNMATCHED})
 
 _HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
 
 
 def scan_text(text: str) -> list[str]:
     """Return the credential kinds found in ``text`` (sorted, unique)."""
+    if "\0" in text:
+        # UTF-16 (PowerShell 5.1 redirects): every other byte is NUL.
+        text += "\n" + text.replace("\0", "")
     if not any(marker in text for marker in _MARKERS):
         return []
     return sorted({kind for kind, pattern in PATTERNS if pattern.search(text)})
@@ -80,10 +85,12 @@ class _AddedLineScanner:
         self._path = ""
         self._old = 0
         self._new = 0
+        self._in_added = False
 
     def feed(self, line: str) -> None:
         if self._old > 0 or self._new > 0:
             kind = line[:1]
+            self._in_added = kind == "+"
             if kind == "+":
                 self._new -= 1
                 self._record(line[1:])
@@ -104,7 +111,8 @@ class _AddedLineScanner:
             self._path = line[4:].strip().removeprefix("b/")
 
     def feed_continuation(self, text: str) -> None:
-        self._record(text)
+        if self._in_added:
+            self._record(text)
 
     def _record(self, text: str) -> None:
         kinds = scan_text(text)
@@ -169,6 +177,7 @@ def _scan_diff(
         # "-diff" in .gitattributes or a NUL byte must not hide the content.
         "--text",
         "--submodule=short",
+        "--no-relative",
         "-U0",
         *args,
     ]
@@ -184,56 +193,62 @@ def _scan_diff(
         )
     except OSError:
         return {}, [SCAN_FAILED]
-    # readline() blocks; the timer guarantees the deadline even when git hangs.
-    timer = threading.Timer(max(deadline - time.monotonic(), 0.05), process.kill)
-    timer.start()
-    try:
-        assert process.stdout is not None
-        for text, continuation in _pieces(process.stdout, deadline, limitations):
-            if continuation:
-                scanner.feed_continuation(text)
-            else:
-                scanner.feed(text)
-        if limitations:
-            process.kill()
-        process.stdout.close()
-        code = process.wait()
-    finally:
-        timer.cancel()
-    if code != 0 and not limitations:
-        limitations.append(SCAN_FAILED)
+    # readline() blocks while ANY process holds the pipe (a clean filter outlives
+    # a killed git), so the reader is a daemon thread that can be abandoned.
+    stream = process.stdout
+    assert stream is not None
+    done = threading.Event()
+
+    def read() -> None:
+        try:
+            for text, continuation in _pieces(stream, deadline, limitations):
+                if continuation:
+                    scanner.feed_continuation(text)
+                else:
+                    scanner.feed(text)
+            if not limitations and process.wait() != 0:
+                limitations.append(SCAN_FAILED)
+        except (OSError, ValueError):
+            limitations.append(SCAN_FAILED)
+        finally:
+            done.set()
+
+    threading.Thread(target=read, daemon=True).start()
+    finished = done.wait(max(deadline - time.monotonic(), 0.05))
+    if not finished or limitations:
+        process.kill()
+    if not finished:
+        # The reader may still append to its own lists: report a fresh one.
+        return {}, [SCAN_TRUNCATED]
+    stream.close()
     return scanner.result(), limitations
 
 
-def _scan_untracked(
-    add: PendingAdd,
-    *,
-    deadline: float,
-    git_executable: str,
+def _list_files(
+    cwd: str, args: Sequence[str], *, deadline: float, git_executable: str
+) -> list[str] | None:
+    """``git ls-files`` output relative to the repository root, None on failure."""
+    code, stdout, _ = gitstate.run_git(
+        ["ls-files", "-z", "--full-name", *args],
+        cwd=cwd,
+        timeout=max(deadline - time.monotonic(), 0.05),
+        env=gitstate.build_env(),
+        git_executable=git_executable,
+    )
+    if code != 0 or len(stdout) >= gitstate.MAX_OUTPUT_CHARS:
+        return None
+    return [entry for entry in stdout.split("\0") if entry]
+
+
+def _scan_files(
+    top: str, names: Sequence[str], *, deadline: float
 ) -> tuple[dict[str, list[str]], list[str]]:
-    """Scan untracked files that a pending ``git add`` would stage."""
-    args = ["ls-files", "--others", "-z", "--full-name"]
-    if not add.include_ignored:
-        args.append("--exclude-standard")
-    if add.kind == ADD_ALL:
-        args.append(":/")
-    else:
-        args += ["--", *add.paths]
-    run = {"cwd": add.cwd, "env": gitstate.build_env(), "git_executable": git_executable}
-    timeout = max(deadline - time.monotonic(), 0.05)
-    code, top, _ = gitstate.run_git(["rev-parse", "--show-toplevel"], timeout=timeout, **run)
-    if code != 0:
-        return {}, [SCAN_FAILED]
-    code, stdout, _ = gitstate.run_git(args, timeout=timeout, **run)
-    if code != 0:
-        return {}, [SCAN_FAILED]
+    """Scan whole working-tree files (content a pending add would stage)."""
     limitations: list[str] = []
-    if len(stdout) >= gitstate.MAX_OUTPUT_CHARS:
-        limitations.append(SCAN_TRUNCATED)
     hits: dict[str, set[str]] = {}
-    for relative in stdout.split("\0"):
-        path = os.path.join(top.strip(), relative)
-        if not relative or os.path.islink(path) or not os.path.isfile(path):
+    for relative in names:
+        path = os.path.join(top, relative)
+        if os.path.islink(path) or not os.path.isfile(path):
             continue
         try:
             with open(path, "rb") as handle:
@@ -253,52 +268,99 @@ def scan_commit(
     content: CommitContent,
     adds: Sequence[PendingAdd] = (),
     *,
+    stash_applied: bool = False,
+    command_text: str = "",
+    deadline: float | None = None,
     timeout: float = gitstate.DEFAULT_TIMEOUT_SECONDS,
     git_executable: str = "git",
 ) -> tuple[dict[str, list[str]], list[str]]:
     """Scan what a ``git commit`` would record.
 
     ``adds`` are ``git add`` commands that run earlier in the same tool call:
-    their content is not in the index yet.  Returns (hits, limitations); a
-    failed or bounded probe is a limitation, not a pass.
+    their content is not in the index yet.  A pathspec that matches nothing now
+    (a ``cd`` or a generator runs first) cannot be scanned as such: the whole
+    tree is scanned instead and a hit there makes the result incomplete rather
+    than a finding.  Returns (hits, limitations); a failed or bounded probe is
+    a limitation, not a pass.
     """
-    deadline = time.monotonic() + min(timeout, MAX_SCAN_SECONDS)
-    code, _, _ = gitstate.run_git(
-        ["rev-parse", "--verify", "--quiet", "HEAD"],
-        cwd=cwd,
-        timeout=timeout,
-        env=gitstate.build_env(),
-        git_executable=git_executable,
-    )
+    if deadline is None:
+        deadline = time.monotonic() + min(timeout, MAX_SCAN_SECONDS)
+
+    def probe(*args: str) -> tuple[int, str]:
+        code, stdout, _ = gitstate.run_git(
+            list(args),
+            cwd=cwd,
+            timeout=max(deadline - time.monotonic(), 0.05),
+            env=gitstate.build_env(),
+            git_executable=git_executable,
+        )
+        return code, stdout.strip()
+
+    code, top = probe("rev-parse", "--show-toplevel")
+    if code != 0:
+        return {}, [SCAN_FAILED]
     # An unborn branch has no HEAD: compare index-tracked files with nothing.
-    base = "HEAD" if code == 0 else _EMPTY_TREE
-    jobs: list[tuple[str, list[str]]] = []
-    if content.index:
-        jobs.append((cwd, ["--cached"]))
-    if content.tracked:
-        jobs.append((cwd, [base]))
-    if content.paths:
-        jobs.append((cwd, [base, "--", *content.paths]))
-    for add in adds:
-        if add.kind == ADD_ALL or (add.kind == ADD_TRACKED and not add.paths):
-            jobs.append((add.cwd, [base]))
-        else:
-            jobs.append((add.cwd, [base, "--", *add.paths]))
+    base = "HEAD" if probe("rev-parse", "--verify", "--quiet", "HEAD")[0] == 0 else _EMPTY_TREE
+
     hits: dict[str, set[str]] = {}
     limitations: list[str] = []
-    results = [
-        _scan_diff(where, args, deadline=deadline, git_executable=git_executable)
-        for where, args in jobs
-    ]
-    results += [
-        _scan_untracked(add, deadline=deadline, git_executable=git_executable)
-        for add in adds
-        if add.kind != ADD_TRACKED
-    ]
-    for found, notes in results:
+
+    def merge(result: tuple[dict[str, list[str]], list[str]]) -> bool:
+        found, notes = result
         limitations.extend(note for note in notes if note not in limitations)
         for path, kinds in found.items():
             hits.setdefault(path, set()).update(kinds)
+        return bool(found)
+
+    def diff(where: str, *args: str) -> tuple[dict[str, list[str]], list[str]]:
+        return _scan_diff(where, args, deadline=deadline, git_executable=git_executable)
+
+    def listing(where: str, *args: str) -> list[str] | None:
+        return _list_files(where, args, deadline=deadline, git_executable=git_executable)
+
+    unmatched = False
+    if content.index:
+        merge(diff(cwd, "--cached"))
+    if content.tracked:
+        merge(diff(cwd, base, "--"))
+    # A widened add already covers a path given to "commit" itself.
+    sources = [(cwd, path, True, False) for path in content.paths]
+    for add in adds:
+        if not add.paths:
+            merge(diff(add.cwd, base, "--"))
+            if add.kind != ADD_TRACKED:
+                ignore = [] if add.include_ignored else ["--exclude-standard"]
+                names = listing(add.cwd, "--others", *ignore, "--", ":/")
+                merge(({}, [SCAN_FAILED]) if names is None else _scan_files(top, names, deadline=deadline))
+        else:
+            sources += [
+                (add.cwd, path, add.kind == ADD_TRACKED, add.include_ignored) for path in add.paths
+            ]
+    for where, path, tracked_only, include_ignored in sources:
+        tracked = listing(where, "--", path)
+        ignore = [] if include_ignored else ["--exclude-standard"]
+        others = [] if tracked_only else listing(where, "--others", *ignore, "--", path)
+        if tracked:
+            merge(diff(where, base, "--", path))
+        if others:
+            merge(_scan_files(top, others, deadline=deadline))
+        if not tracked and not others and not path.startswith((":!", ":^", ":(exclude")):
+            unmatched = True
+    if unmatched:
+        before = set(limitations)
+        found, notes = diff(cwd, base, "--")
+        names = listing(cwd, "--others", "--exclude-standard", "--", ":/")
+        more, more_notes = (
+            ({}, [SCAN_FAILED]) if names is None else _scan_files(top, names, deadline=deadline)
+        )
+        for note in [*notes, *more_notes, *([SCAN_UNMATCHED] if found or more else [])]:
+            if note not in before and note not in limitations:
+                limitations.append(note)
+    if stash_applied and probe("rev-parse", "--verify", "--quiet", "refs/stash")[0] == 0:
+        merge(diff(cwd, "stash@{0}^1", "stash@{0}", "--"))
+    if command_text and scan_text(command_text):
+        # echo <token> > f && git add f && git commit, or a commit message.
+        hits.setdefault("(command text)", set()).update(scan_text(command_text))
     return {path: sorted(kinds) for path, kinds in sorted(hits.items())}, limitations
 
 

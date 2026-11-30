@@ -4,8 +4,9 @@ Agents routinely chain commands (``git add -A && git commit``,
 ``git switch main && git push``).  The repository is probed once, before any of
 them runs, so a later command must not be judged against that state alone.
 This module tracks only the effects that can turn a safe-looking later command
-into a lossy or published one.  It never executes anything and, when an effect
-cannot be predicted, it makes the decision stricter, never looser.
+into a lossy or published one.  It never executes anything.  A predicted state
+is judged IN ADDITION to the probed one (the earlier command may fail), so a
+prediction can make a decision stricter, never looser.
 """
 
 from __future__ import annotations
@@ -130,9 +131,21 @@ class Effects:
     pending_adds: list[PendingAdd] = dataclasses.field(default_factory=list)
     commits_on: set[str] = dataclasses.field(default_factory=set)
     stashed: bool = False
+    # A stash entry lands in the tree; its content may be committed later.
+    stash_applied: bool = False
+    # Something was unstaged: a pending add no longer proves a commit records it.
+    unstaged: bool = False
     # "stash pop"/"stash branch" put the ONLY copy of some work into the tree.
     # (A pull, merge or reset leaves its content reachable from refs/reflog.)
     tree_filled: bool = False
+
+    @property
+    def predicts_state(self) -> bool:
+        return self.branch is not None or self.base != "HEAD"
+
+    def probed_view(self) -> Effects:
+        """The same effects without any predicted branch switch."""
+        return dataclasses.replace(self, branch=None, base="HEAD")
 
     def record(
         self,
@@ -158,13 +171,26 @@ class Effects:
             action = positionals[0] if positionals else "push"
             if action in ("push", "save", "store"):
                 self.stashed = True
-            elif action in ("pop", "branch"):
-                self.tree_filled = True
+            elif action in ("pop", "apply", "branch"):
+                self.stash_applied = True
+                self.tree_filled = self.tree_filled or action != "apply"
                 if action == "branch":
                     self.branch = positionals[1] if len(positionals) > 1 else ""
                     self.base = ""
         elif sub in ("checkout", "switch"):
             self._record_switch(tokens, flags, positionals, resolve)
+        elif sub == "branch" and flags & {"-m", "-M", "--move"} and positionals:
+            # "branch -M main" renames the CURRENT branch.
+            if len(positionals) == 1 or positionals[0] == current_branch:
+                self.branch = positionals[-1]
+        elif sub == "restore" and "--staged" in flags:
+            self.unstaged = True
+        elif sub == "rm" and "--cached" in flags:
+            self.unstaged = True
+        elif sub == "reset":
+            self.unstaged = True
+            if positionals:
+                self.base = ""  # HEAD may move back
         if sub in _COMMITTING:
             self.commits_on.add(current_branch)
             if sub == "rebase" and len(positionals) > 1:
@@ -200,20 +226,22 @@ class Effects:
             if rest:
                 self.base = rest[0]
             return
-        if "--" in flags or not positionals:
-            if tokens[-1] == "-":
-                self.branch, self.base = "", ""
+        if tokens[-1] == "-":
+            self.branch, self.base = "", ""
+            return
+        if not positionals or ("--" in flags and tokens[-1] != "--"):
             return
         if len(positionals) > 1:  # checkout <tree-ish> <path>...
             return
         target = positionals[0]
-        if tokens[0] == "checkout" and resolve == "path":
+        if (tokens[0] == "checkout" and resolve == "path") or target in ("HEAD", "@"):
             return
         if target == "-" or target.startswith("@{"):
             self.branch, self.base = "", ""
             return
         self.branch = target
-        self.base = target
+        if resolve != "missing":
+            self.base = target
 
 
 def relies_on_tree(rule: str) -> bool:

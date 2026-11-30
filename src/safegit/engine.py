@@ -22,6 +22,7 @@ import fnmatch
 import os
 import re
 import stat
+import time
 from typing import Any
 
 from . import adapters, approvals, gitop, gitstate, policy as policy_module, secretscan, sequence, shellparse
@@ -75,6 +76,18 @@ _STATE_DEPENDENT_RULES: frozenset[str] = frozenset(
         gitop.RULE_STASH_DESTROY,
         gitop.RULE_ADD_ALL,
         gitop.RULE_REBASE,
+    }
+)
+
+_BRANCH_DEPENDENT_RULES = frozenset(
+    {
+        gitop.RULE_COMMIT_PLAIN,
+        gitop.RULE_PUSH_PLAIN,
+        gitop.RULE_PUSH_FORCE,
+        gitop.RULE_PUSH_FORCE_LEASE,
+        gitop.RULE_PUSH_BROAD,
+        gitop.RULE_PUSH_DELETE,
+        gitop.RULE_BRANCH_DELETE_FORCE,
     }
 )
 
@@ -221,6 +234,8 @@ class EngineContext:
     approval_store: str = ""
     check_approvals: bool = True
     state_cache: dict[str, gitstate.RepoState] = dataclasses.field(default_factory=dict)
+    # One content-scan budget per decision; set when the first commit is seen.
+    scan_deadline: float = 0.0
 
     @property
     def store_path(self) -> Any:
@@ -875,6 +890,8 @@ def _op_finding(
     state: gitstate.RepoState,
     effects: sequence.Effects | None = None,
     cwd: str = "",
+    command_text: str = "",
+    scan_content: bool = True,
 ) -> tuple[list[Finding], list[str]]:
     policy = ctx.policy
     rule = op.rule_id
@@ -912,18 +929,30 @@ def _op_finding(
             )
         )
 
-    if rule in (gitop.RULE_COMMIT_PLAIN, gitop.RULE_COMMIT_AMEND) and state.available:
+    if (
+        scan_content
+        and rule in (gitop.RULE_COMMIT_PLAIN, gitop.RULE_COMMIT_AMEND)
+        and state.available
+    ):
+        if not ctx.scan_deadline:
+            ctx.scan_deadline = time.monotonic() + min(ctx.timeout, secretscan.MAX_SCAN_SECONDS)
         # Content check first: a credential in the commit is a DENY whatever
         # the rest of the commit rules would say.
         hits, scan_limitations = secretscan.scan_commit(
             cwd or state.root,
             sequence.commit_content(op.invocation.tokens),
             effects.pending_adds,
+            stash_applied=effects.stash_applied,
+            command_text=command_text,
+            deadline=ctx.scan_deadline,
             timeout=ctx.timeout,
             git_executable=ctx.git_executable,
         )
         limitations.extend(scan_limitations)
         secret_verdict = policy.rule_verdict(policy_module.FS_SECRET_WRITE)
+        if effects.unstaged and effects.pending_adds and secret_verdict == DENY:
+            # "add -A && reset secret.py && commit": the file may be unstaged again.
+            secret_verdict = REQUIRE_OWNER
         if hits:
             kinds = sorted({kind for found in hits.values() for kind in found})
             findings.append(
@@ -963,13 +992,21 @@ def _op_finding(
             emit()
             limitations.append(REASON_UNKNOWN_STATE)
             return findings, limitations
-        at_risk = _conflict_work_at_risk(ctx, state, ["."])
+        at_risk = _conflict_work_at_risk(ctx, state, [":/"], cwd or state.root)
         evidence["hand_made_changes"] = at_risk
-        if at_risk == 0:
+        staged = _staged_merge_results(ctx, state)
+        evidence["staged_merge_results"] = staged
+        if at_risk == 0 and staged != 0:
             emit(
-                final_verdict=ALLOW,
+                final_verdict=REQUIRE_OWNER,
+                final_reason=REASON_REQUIRE_OWNER,
+                final_detail="merge --abort discards staged merge results that may be resolved by hand",
+            )
+        elif at_risk == 0:
+            emit(
+                final_verdict=most_restrictive(ALLOW, policy.rule_verdict(gitop.RULE_MERGE)),
                 final_reason=REASON_ALLOW_NO_LOCAL_CHANGES,
-                final_detail="merge --abort with no hand-made resolution or edit",
+                final_detail="merge --abort with no hand-made resolution or edit found",
             )
         elif at_risk > 0:
             emit(
@@ -1002,7 +1039,11 @@ def _op_finding(
 
     elif rule == gitop.RULE_CHECKOUT_DISCARD and op.ambiguity == "conflict_side":
         targets = [p for p in op.positionals] or ["."]
-        at_risk = _conflict_work_at_risk(ctx, state, targets) if state.available else -1
+        at_risk = (
+            _conflict_work_at_risk(ctx, state, targets, cwd or state.root)
+            if state.available
+            else -1
+        )
         evidence["target"] = " ".join(targets)
         evidence["hand_made_changes"] = at_risk
         if at_risk == 0:
@@ -1128,7 +1169,7 @@ def _op_finding(
             ):
                 continue
             unmerged_by_branch[branch] = gitstate.unmerged_commit_count(
-                state, branch, base=base, timeout=ctx.timeout, git_executable=ctx.git_executable
+                state, "refs/heads/" + branch, base=base, timeout=ctx.timeout, git_executable=ctx.git_executable
             )
         evidence["branch"] = " ".join(branches)
         evidence["unmerged_commits"] = (
@@ -1230,6 +1271,9 @@ def _op_finding(
         ]
         targets = [t for t in targets if t]
         for candidate in targets:
+            if "*" in candidate:
+                branch = next(iter(policy.protected_branches), candidate)
+                break
             if _is_protected_branch(candidate, policy):
                 branch = candidate
                 break
@@ -1360,7 +1404,7 @@ _MAX_MARKER_SCAN_BYTES = 4_000_000
 
 
 def _conflict_work_at_risk(
-    ctx: EngineContext, state: gitstate.RepoState, targets: list[str]
+    ctx: EngineContext, state: gitstate.RepoState, targets: list[str], cwd: str
 ) -> int:
     """Files under ``targets`` whose working-tree content a conflict reset loses.
 
@@ -1373,7 +1417,7 @@ def _conflict_work_at_risk(
         return -1
     code, stdout, _ = gitstate.run_git(
         ["status", "--porcelain=v1", "-z", "--untracked-files=no", "--", *targets],
-        cwd=ctx.cwd if os.path.isdir(ctx.cwd) else state.root,
+        cwd=cwd if os.path.isdir(cwd) else state.root,
         timeout=ctx.timeout,
         env=gitstate.build_env(),
         git_executable=ctx.git_executable,
@@ -1403,6 +1447,27 @@ def _conflict_work_at_risk(
         elif xy[1] not in (" ", "?", "!"):
             at_risk += 1
     return at_risk
+
+
+def _staged_merge_results(ctx: EngineContext, state: gitstate.RepoState) -> int:
+    """Staged files that differ from both merge parents (-1 unknown).
+
+    Git's own clean three-way merges look the same as a resolution the user
+    typed and added, so a non-zero count needs the owner, it is not a proof.
+    """
+    names: list[set[str]] = []
+    for parent in ("HEAD", "MERGE_HEAD"):
+        code, stdout, _ = gitstate.run_git(
+            ["diff", "--cached", "--name-only", "--no-renames", "--diff-filter=u", "-z", parent, "--"],
+            cwd=state.root,
+            timeout=ctx.timeout,
+            env=gitstate.build_env(),
+            git_executable=ctx.git_executable,
+        )
+        if code != 0:
+            return -1
+        names.append({entry for entry in stdout.split("\0") if entry})
+    return len(names[0] & names[1])
 
 
 def _message_for(rule: str, detail: str, verdict: str) -> str:
@@ -1511,6 +1576,7 @@ def evaluate(
     }
 
     effects_by_repo: dict[str, sequence.Effects] = {}
+    ctx.scan_deadline = 0.0
     for action in call.actions:
         if isinstance(action, adapters.FileAction):
             findings, extra = _evaluate_file_action(action, ctx=ctx)
@@ -1578,16 +1644,33 @@ def evaluate(
             effects = effects_by_repo.setdefault(
                 os.path.normcase(invocation_state.root or invocation_dir), sequence.Effects()
             )
+            predicted_state = invocation_state
             if effects.branch is not None:
-                # An earlier command in this call already switched branches.
-                invocation_state = dataclasses.replace(
+                # An earlier command in this call switches branches - if it succeeds.
+                predicted_state = dataclasses.replace(
                     invocation_state, branch=effects.branch, upstream="", ahead=-1, behind=-1
                 )
             ops = gitop.classify_all(invocation)
             for op in ops:
                 findings, extra = _op_finding(
-                    op, ctx=ctx, state=invocation_state, effects=effects, cwd=invocation_dir
+                    op,
+                    ctx=ctx,
+                    state=invocation_state,
+                    effects=effects.probed_view(),
+                    cwd=invocation_dir,
+                    command_text=action.command,
                 )
+                if effects.predicts_state and op.rule_id in _BRANCH_DEPENDENT_RULES:
+                    # Both outcomes of the earlier switch must be acceptable.
+                    predicted, _ = _op_finding(
+                        op,
+                        ctx=ctx,
+                        state=predicted_state,
+                        effects=effects,
+                        cwd=invocation_dir,
+                        scan_content=False,
+                    )
+                    findings.extend(predicted)
                 _withdraw_stale_allow(op, findings, effects=effects, policy=policy)
                 limitations.extend(extra)
                 if (
@@ -1623,7 +1706,7 @@ def evaluate(
                     flags=ops[0].flags,
                     positionals=ops[0].positionals,
                     cwd=invocation_dir,
-                    current_branch=invocation_state.branch,
+                    current_branch=predicted_state.branch,
                     resolve=_checkout_target_kind(ctx, invocation_state, ops[0]),
                 )
 

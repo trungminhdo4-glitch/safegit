@@ -997,7 +997,7 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
 
     elif subcommand == "branch":
         if _flag_present(flags, "-D") or (
-            _flag_present(flags, "--delete") and _flag_present(flags, "--force")
+            _flag_present(flags, "-d", "--delete") and _flag_present(flags, "-f", "--force")
         ):
             add(
                 RULE_BRANCH_DELETE_FORCE,

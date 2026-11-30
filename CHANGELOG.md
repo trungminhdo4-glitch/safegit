@@ -61,6 +61,10 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 * The credential scan follows hunk line counts (an added `++ ` line could hide
   content), reads past 2 MB, ignores `-diff` attributes, and needs the owner
   when it could not finish instead of passing silently.
+* `merge --abort` reads the target repository from its root and needs the owner
+  when staged merge results would be lost; `branch -d -f` is a forced delete; a
+  tag named like a branch no longer hides unmerged commits; wildcard refspecs
+  count as a push to a protected branch.
 
 ## 0.1.0 - release candidate
 

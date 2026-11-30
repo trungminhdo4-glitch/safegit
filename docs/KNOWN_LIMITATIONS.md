@@ -115,3 +115,22 @@ hidden in a footnote of the README.
     called `safegit`; see `_owner/NAME_AVAILABILITY.md` in the release
     candidate. This is a documentation and branding problem, not a technical
     one, but it is unresolved.
+
+## Chained commands and the commit content scan
+
+* Only git effects are tracked inside one tool call, not the effects of other
+  programs: `find -exec git add`, a script that writes a file and stages it, or
+  a generator whose output is not there yet are invisible. The installed
+  pre-commit hook (`safegit install githooks`) scans the real index and is the
+  second line for these cases.
+* Content that already exists in another ref (`merge --squash`,
+  `cherry-pick -n`, `checkout <rev> -- <path>`) is not scanned again.
+* `commit --pathspec-from-file` is treated as "all tracked files".
+* A partly resolved file that still has one conflict marker counts as git
+  output, so `merge --abort` may discard that partial resolution.
+* `git branch -M a b` / `-C a b` over an existing branch is judged by
+  `git.branch.rename`, without checking which commits `b` loses.
+* Large commits (64 MB of diff, or more than about four seconds of scanning)
+  need the owner instead of passing unscanned.
+* A credential typed into the command line itself (commit message, file name)
+  is blocked, but the decision object still names the command.
