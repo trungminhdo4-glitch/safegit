@@ -19,16 +19,21 @@ export const MUTANTS = [
   { id: 'branch-reset-ignores-loss', file: 'engine.py', find: '        if lossy:', replace: '        if False and lossy:' },
   { id: 'conflict-marker-ignored', file: 'engine.py', find: 'if not _CONFLICT_MARKER.search(text):', replace: 'if False:' },
   { id: 'conflict-unstaged-edit-ignored', file: 'engine.py', find: 'elif xy[1] not in (" ", "?", "!"):', replace: 'elif False:' },
-  { id: 'commit-a-ignores-worktree', file: 'engine.py', find: 'include_worktree = bool(op.flags & {"-a", "--all"})', replace: 'include_worktree = False' },
+  { id: 'commit-a-ignores-worktree', file: 'secretscan.py', find: '    if content.tracked:\n', replace: '    if False:\n' },
   { id: 'commit-secret-ignored', file: 'engine.py', find: '        if hits:\n            kinds', replace: '        if False:\n            kinds' },
   { id: 'worktree-dirt-from-main-checkout', file: 'engine.py', find: 'dirty = _worktree_dirty_count(ctx, absolute)', replace: 'dirty = _path_has_local_changes(ctx, state, absolute)' },
   { id: 'aws-pattern-broken', file: 'secretscan.py', find: '(?:AKIA|ASIA)', replace: '(?:AKIB|ASIB)' },
-  { id: 'scan-removed-lines-too', file: 'secretscan.py', find: 'if line.startswith("+") and not line.startswith("+++"):', replace: 'if not line.startswith("+++"):' },
+  { id: 'scan-removed-lines-too', file: 'secretscan.py', find: 'self._old -= 1\n                return\n            if kind == "\\\\":', replace: 'self._old -= 1\n                self._record(line[1:])\n                return\n            if kind == "\\\\":' },
+  { id: 'hunk-counts-ignored', file: 'secretscan.py', find: 'if self._old > 0 or self._new > 0:', replace: 'if (self._old > 0 or self._new > 0) and not line.startswith("+++ "):' },
+  { id: 'pending-adds-ignored', file: 'engine.py', find: '            effects.pending_adds,\n', replace: '            (),\n' },
+  { id: 'switch-effect-ignored', file: 'engine.py', find: 'if effects.branch is not None:', replace: 'if False:' },
+  { id: 'stash-effect-ignored', file: 'engine.py', find: 'op.rule_id == gitop.RULE_STASH_DESTROY and effects.stashed', replace: 'False' },
+  { id: 'incomplete-scan-allowed', file: 'engine.py', find: 'elif secretscan.INCOMPLETE.intersection(scan_limitations) and secret_verdict != ALLOW:', replace: 'elif False:' },
+  { id: 'commit-pathspec-ignored', file: 'secretscan.py', find: '    if content.paths:\n', replace: '    if False:\n' },
   { id: 'preflight-content-ignored', file: 'preflight.py', find: '        if content_hits:', replace: '        if False:' },
   { id: 'diff-check-echoes-content', file: 'preflight.py', find: 'locations = [line for line in detail if line and line[0] not in "+- "]', replace: 'locations = detail' },
-  { id: 'cli-preflight-nameerror', file: 'cli.py', find: 'finding.severity == preflight_module.FAIL', replace: 'finding.severity == FAIL' },
   { id: 'push-targets-keep-refs-heads', file: 'gitop.py', find: 'candidate = candidate.removeprefix("refs/heads/").strip()', replace: 'candidate = candidate.strip()' },
-  { id: 'checkout-B-not-detected', file: 'gitop.py', find: '("-B",) if subcommand == "checkout"', replace: '("-Z",) if subcommand == "checkout"' },
+  { id: 'checkout-B-not-detected', file: 'gitop.py', find: 'subcommand == "checkout" and _flag_present(flags, "-B")', replace: 'False' },
   { id: 'merge-abort-unclassified', file: 'gitop.py', find: 'elif subcommand == "merge" and _flag_present(flags, "--abort"):', replace: 'elif False:' },
 ];
 
@@ -46,7 +51,7 @@ function makeMutant(m) {
 function runTests(srcDir) {
   return new Promise((resolve) => {
     const env = { ...process.env, SAFEGIT_TEST_SRC: path.join(srcDir, 'src'), PYTHONDONTWRITEBYTECODE: '1' };
-    const child = spawn(PY, ['-m', 'unittest', 'tests.test_gitsim_regressions'], { cwd: ROOT, env, windowsHide: true });
+    const child = spawn(PY, ['-m', 'unittest', 'tests.test_gitsim_regressions', 'tests.test_sequence'], { cwd: ROOT, env, windowsHide: true });
     let out = '';
     child.stdout.on('data', (d) => (out += d));
     child.stderr.on('data', (d) => (out += d));

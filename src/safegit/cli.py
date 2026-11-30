@@ -394,8 +394,8 @@ def cmd_preflight(args: argparse.Namespace) -> int:
                 {
                     "rule_id": "preflight.%s" % finding.check,
                     "verdict": DENY
-                    if finding.severity == preflight_module.FAIL
-                    else (REQUIRE_OWNER if finding.severity == preflight_module.WARN else ALLOW),
+                    if finding.severity == FAIL
+                    else (REQUIRE_OWNER if finding.severity == WARN else ALLOW),
                     "reason_code": "PREFLIGHT_%s" % finding.severity,
                     "message": finding.message,
                     "evidence": {

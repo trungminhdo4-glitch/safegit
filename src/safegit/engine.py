@@ -24,7 +24,7 @@ import re
 import stat
 from typing import Any
 
-from . import adapters, approvals, gitop, gitstate, policy as policy_module, secretscan, shellparse
+from . import adapters, approvals, gitop, gitstate, policy as policy_module, secretscan, sequence, shellparse
 from .verdicts import (
     ALLOW,
     DENY,
@@ -43,6 +43,7 @@ REASON_DENY_PUBLISHED_HISTORY = "DENY_WOULD_REWRITE_PUBLISHED_HISTORY"
 REASON_DENY_PROTECTED_PATH = "DENY_PROTECTED_PATH_WRITE"
 REASON_DENY_SECRET_PATH = "DENY_SECRET_PATH_WRITE"
 REASON_DENY_SECRET_CONTENT = "DENY_SECRET_CONTENT_IN_COMMIT"
+REASON_REQUIRE_OWNER_SCAN = "REQUIRE_OWNER_SECRET_SCAN_INCOMPLETE"
 REASON_DENY_REMOTE_COMMITS = "DENY_WOULD_REWRITE_REMOTE_COMMITS"
 REASON_REQUIRE_OWNER = "REQUIRE_OWNER_POLICY_RULE"
 REASON_REQUIRE_OWNER_BRANCH = "REQUIRE_OWNER_PROTECTED_BRANCH"
@@ -872,9 +873,12 @@ def _op_finding(
     *,
     ctx: EngineContext,
     state: gitstate.RepoState,
+    effects: sequence.Effects | None = None,
+    cwd: str = "",
 ) -> tuple[list[Finding], list[str]]:
     policy = ctx.policy
     rule = op.rule_id
+    effects = effects or sequence.Effects()
     verdict = policy.rule_verdict(rule)
     limitations: list[str] = []
     findings: list[Finding] = []
@@ -911,20 +915,21 @@ def _op_finding(
     if rule in (gitop.RULE_COMMIT_PLAIN, gitop.RULE_COMMIT_AMEND) and state.available:
         # Content check first: a credential in the commit is a DENY whatever
         # the rest of the commit rules would say.
-        include_worktree = bool(op.flags & {"-a", "--all"})
-        hits, scan_limitations = secretscan.scan_repo_diff(
-            state.root,
-            include_worktree=include_worktree,
+        hits, scan_limitations = secretscan.scan_commit(
+            cwd or state.root,
+            sequence.commit_content(op.invocation.tokens),
+            effects.pending_adds,
             timeout=ctx.timeout,
             git_executable=ctx.git_executable,
         )
         limitations.extend(scan_limitations)
+        secret_verdict = policy.rule_verdict(policy_module.FS_SECRET_WRITE)
         if hits:
             kinds = sorted({kind for found in hits.values() for kind in found})
             findings.append(
                 Finding(
                     rule_id=policy_module.FS_SECRET_WRITE,
-                    verdict=policy.rule_verdict(policy_module.FS_SECRET_WRITE),
+                    verdict=secret_verdict,
                     reason_code=REASON_DENY_SECRET_CONTENT,
                     message=_message_for(
                         policy_module.FS_SECRET_WRITE,
@@ -934,6 +939,22 @@ def _op_finding(
                     ),
                     action=op.invocation.describe(),
                     evidence={"secret_kinds": kinds, "paths": sorted(hits)[:10]},
+                )
+            )
+        elif secretscan.INCOMPLETE.intersection(scan_limitations) and secret_verdict != ALLOW:
+            findings.append(
+                Finding(
+                    rule_id=policy_module.FS_SECRET_WRITE,
+                    verdict=REQUIRE_OWNER,
+                    reason_code=REASON_REQUIRE_OWNER_SCAN,
+                    message=_message_for(
+                        policy_module.FS_SECRET_WRITE,
+                        "commit content could not be scanned completely for credentials;"
+                        " commit fewer or smaller files at once",
+                        REQUIRE_OWNER,
+                    ),
+                    action=op.invocation.describe(),
+                    evidence={"limitations": sorted(scan_limitations)},
                 )
             )
 
@@ -1090,6 +1111,13 @@ def _op_finding(
         else:
             branches = list(op.positionals) or ([op.branch_hint] if op.branch_hint else [])
             base = "HEAD"
+        if base == "HEAD":
+            base = effects.base  # an earlier switch in this command moved HEAD
+        if not base or effects.commits_on.intersection(branches):
+            # The branch gains commits, or HEAD ends up somewhere unknown,
+            # before this command runs: the state cannot prove it is merged.
+            emit(final_detail="branch state changes earlier in the same command")
+            return findings, limitations
         if not (state.available and branches):
             emit()
             return findings, limitations
@@ -1215,6 +1243,14 @@ def _op_finding(
             evidence["behind"] = state.behind
         if len(targets) > 1:
             evidence["push_targets"] = targets
+        if effects.branch == "" and (not op.refspecs or "HEAD" in gitop.push_targets(op.refspecs)):
+            emit(
+                final_verdict=most_restrictive(verdict, REQUIRE_OWNER),
+                final_reason=REASON_REQUIRE_OWNER_BRANCH,
+                final_detail="an earlier command in the same call switches to a branch"
+                " that cannot be predicted; name the branch explicitly",
+            )
+            return findings, limitations
         protected = _is_protected_branch(branch, policy)
         if protected:
             evidence["protected_branch"] = branch
@@ -1416,6 +1452,47 @@ def _escalate_for_unknown(
     return REQUIRE_OWNER, REASON_UNKNOWN_RULE
 
 
+def _checkout_target_kind(
+    ctx: EngineContext, state: gitstate.RepoState, op: gitop.GitOp
+) -> str:
+    """Resolve ``git checkout X`` to ref/path; '' when there is nothing to resolve."""
+    if op.subcommand != "checkout" or len(op.positionals) != 1 or not state.available:
+        return ""
+    return gitstate.resolve_path_or_ref(
+        state, op.positionals[0], timeout=ctx.timeout, git_executable=ctx.git_executable
+    )
+
+
+def _withdraw_stale_allow(
+    op: gitop.GitOp,
+    findings: list[Finding],
+    *,
+    effects: sequence.Effects,
+    policy: policy_module.Policy,
+) -> None:
+    """Undo a state-based ALLOW that an earlier command in the call invalidates."""
+    stale = (op.rule_id == gitop.RULE_STASH_DESTROY and effects.stashed) or (
+        effects.tree_filled and sequence.relies_on_tree(op.rule_id)
+    )
+    if not stale:
+        return
+    for finding in findings:
+        if finding.rule_id != op.rule_id or finding.verdict != ALLOW:
+            continue
+        if finding.reason_code not in (REASON_ALLOW_NO_LOCAL_CHANGES, REASON_ALLOW_NO_EFFECT):
+            continue
+        finding.verdict = policy.rule_verdict(op.rule_id)
+        finding.reason_code = (
+            REASON_DENY_POLICY if finding.verdict == DENY else REASON_REQUIRE_OWNER
+        )
+        finding.message = _message_for(
+            op.rule_id,
+            "an earlier command in the same call creates the work this would discard",
+            finding.verdict,
+        )
+        finding.evidence["state_changed_in_command"] = True
+
+
 def evaluate(
     tool_name: str,
     tool_args: dict[str, Any] | None,
@@ -1433,6 +1510,7 @@ def evaluate(
         "actions": len(call.actions),
     }
 
+    effects_by_repo: dict[str, sequence.Effects] = {}
     for action in call.actions:
         if isinstance(action, adapters.FileAction):
             findings, extra = _evaluate_file_action(action, ctx=ctx)
@@ -1497,8 +1575,20 @@ def evaluate(
             invocation_state = _state_for(ctx, invocation_dir)
             if invocation_state.available:
                 evidence["repo"] = invocation_state.to_dict()
-            for op in gitop.classify_all(invocation):
-                findings, extra = _op_finding(op, ctx=ctx, state=invocation_state)
+            effects = effects_by_repo.setdefault(
+                os.path.normcase(invocation_state.root or invocation_dir), sequence.Effects()
+            )
+            if effects.branch is not None:
+                # An earlier command in this call already switched branches.
+                invocation_state = dataclasses.replace(
+                    invocation_state, branch=effects.branch, upstream="", ahead=-1, behind=-1
+                )
+            ops = gitop.classify_all(invocation)
+            for op in ops:
+                findings, extra = _op_finding(
+                    op, ctx=ctx, state=invocation_state, effects=effects, cwd=invocation_dir
+                )
+                _withdraw_stale_allow(op, findings, effects=effects, policy=policy)
                 limitations.extend(extra)
                 if (
                     not invocation_state.available
@@ -1527,6 +1617,15 @@ def evaluate(
                         )
                     )
                 all_findings.extend(findings)
+            if ops:
+                effects.record(
+                    invocation.tokens,
+                    flags=ops[0].flags,
+                    positionals=ops[0].positionals,
+                    cwd=invocation_dir,
+                    current_branch=invocation_state.branch,
+                    resolve=_checkout_target_kind(ctx, invocation_state, ops[0]),
+                )
 
     if not all_findings:
         out_of_scope_limitations = {

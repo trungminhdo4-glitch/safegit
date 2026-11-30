@@ -422,7 +422,7 @@ def run_preflight(
             )
         )
     if staged_files:
-        content_hits, content_limitations = secretscan.scan_repo_diff(
+        content_hits, content_limitations = secretscan.scan_staged(
             root, timeout=timeout, git_executable=git_executable
         )
         limitations.extend(content_limitations)
@@ -436,12 +436,12 @@ def run_preflight(
                     paths=sorted(content_hits),
                 )
             )
-        elif "SECRET_CONTENT_SCAN_FAILED" in content_limitations:
+        elif secretscan.INCOMPLETE.intersection(content_limitations):
             findings.append(
                 PreflightFinding(
                     check="secret_content",
                     severity=WARN,
-                    message="staged content could not be scanned for credentials",
+                    message="staged content could not be scanned completely for credentials",
                 )
             )
     if protected_hits and preflight_config.block_denied_paths:

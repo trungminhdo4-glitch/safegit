@@ -53,6 +53,14 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 * `merge --abort` and `checkout --ours/--theirs` are denied when they would
   discard hand-made conflict resolutions or edits.
 * `worktree remove --force` reads the dirt of the linked worktree itself.
+* Commands chained in one tool call are no longer judged against the state
+  before the whole call: `git add -A && git commit` scans what the add will
+  stage, `git switch main && git push` is a push to `main`, and
+  `git stash && git stash drop` is no longer "nothing to lose". Also covers
+  `commit <path>` and `commit -i`. Measured with `node sim/measure-flows.mjs`.
+* The credential scan follows hunk line counts (an added `++ ` line could hide
+  content), reads past 2 MB, ignores `-diff` attributes, and needs the owner
+  when it could not finish instead of passing silently.
 
 ## 0.1.0 - release candidate
 
