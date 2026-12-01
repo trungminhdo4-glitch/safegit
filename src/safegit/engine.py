@@ -906,10 +906,31 @@ def _conservative_path_findings(
 
 
 _GIT_PROGRAMS = frozenset({"git", "git.exe"})
-# Programs that only read and print.
+# Programs that only read and print.  Used for additional findings only, so a
+# program listed here is judged as the conservative reading judges it.
 _READERS = frozenset(
-    "cd echo printf ls cat grep head tail wc pwd true false sleep date".split()
+    "cd echo printf ls cat grep rg head tail wc pwd true false sleep date du diff stat"
+    " cut tr uniq jq icacls dir type test-path write-output write-host out-string"
+    " where-object where select ft set-location".split()
 )
+_READER_PREFIXES = ("get-", "select-", "sort-", "format-", "measure-")
+_FIND_ACTIONS = ("-delete", "-exec", "-ok", "-fprint", "-fls")
+
+
+def _only_reads(argv: tuple[str, ...]) -> bool:
+    if len(argv) > 2 and argv[0].startswith("$") and argv[1] == "=":
+        argv = argv[2:]
+    program = shellparse.basename(argv[0].lstrip("(@&$"))
+    words = argv[1:]
+    if program == "find":
+        return not any(word.startswith(_FIND_ACTIONS) for word in words)
+    if program == "sort":
+        return not any(word.startswith(("-o", "--o")) for word in words)
+    if "ForEach" in " ".join(words) or any("{" in word for word in words):
+        return program in ("where-object", "where")
+    return program in _READERS or program.startswith(_READER_PREFIXES)
+
+
 # The only sed scripts that are certain to print and do nothing else.
 _SED_PRINT = re.compile(r"^(?:\d+|\$)?(?:,(?:\d+|\$))?p$")
 
@@ -941,7 +962,7 @@ def _is_write_command(command: shellparse.ParsedCommand) -> bool:
             word.startswith(("--output", "-o", "--upload-pack", "--exec", "-c", "--config"))
             for word in command.argv[1:]
         )
-    return program not in _READERS
+    return not _only_reads(command.argv)
 
 
 def _output_targets(command: shellparse.ParsedCommand) -> list[str]:
@@ -2064,6 +2085,18 @@ def _command_findings(
     return findings, limitations
 
 
+def _identity(invocation: gitop.GitInvocation) -> tuple[Any, ...]:
+    return (
+        invocation.tokens,
+        invocation.cwd_hint,
+        invocation.git_dir_hint,
+        invocation.work_tree_hint,
+        invocation.config_overrides,
+        invocation.env_assignments,
+        invocation.dynamic_args,
+    )
+
+
 def _hinted_directory(invocation: gitop.GitInvocation, base: str) -> str:
     if not invocation.cwd_hint:
         return base
@@ -2146,7 +2179,13 @@ def _added_findings(
     ]
     limitations: list[str] = []
     effects: dict[str, sequence.Effects] = {}
-    for invocation in gitop.resolve_invocations(scoped):
+    invocations = gitop.resolve_invocations(scoped)
+    if [_identity(item) for item in invocations] == [
+        _identity(item) for item in gitop.resolve_invocations(conservative)
+    ]:
+        # The same commands were already judged here, one by one and in order.
+        everywhere = [directory for directory in everywhere if directory != base]
+    for invocation in invocations:
         for directory in everywhere:
             found, _ = _invocation_findings(
                 invocation,

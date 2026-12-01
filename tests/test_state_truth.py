@@ -357,6 +357,29 @@ class ThirdReviewFindings(RepoCase):
                 self.assertNotEqual(self.verdict(command), ALLOW)
 
 
+class ReadersStayFree(RepoCase):
+    """Reading a guarded path was free before; additional findings keep it so."""
+
+    def test_readers(self) -> None:
+        for tool, command in (
+            ("PowerShell", "Get-Content .github/workflows/ci.yml | Select -First 70"),
+            ("PowerShell", "$c = Get-Content .github/workflows/ci.yml"),
+            ("Bash", "find . -name x -not -path ./.git/x"),
+            ("Bash", "cd sub && grep -o process.env.HOME b | sort | uniq -c"),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.verdict(command, tool=tool), ALLOW)
+
+    def test_writers(self) -> None:
+        for command in (
+            "cd .git && find . -name config -delete",
+            "cd .git && sort -o config config",
+            "cd .git && rm config",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.verdict(command), ALLOW)
+
+
 class BoundedProbeTests(RepoCase):
     def hang(self) -> None:
         self.write("slow.py", "import sys, time\ntime.sleep(30)\nsys.stdout.write(sys.stdin.read())\n")
