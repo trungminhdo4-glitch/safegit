@@ -471,6 +471,30 @@ class FourthReviewFindings(RepoCase):
         self.assertEqual(decision.verdict, REQUIRE_OWNER)
         approval.assert_not_called()
 
+    def test_a_slow_git_behind_a_link(self) -> None:
+        os.makedirs(os.path.join(self.clean, ".claude"))
+        target = os.path.join(self.clean, ".claude")
+        # Outside any repository, and inside another one.
+        for link in (os.path.join(self.top, "link"), os.path.join(self.dirty, "link")):
+            if os.name == "nt":
+                subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", link, target], check=True, capture_output=True
+                )
+            else:
+                os.symlink(target, link)
+            ctx = engine.EngineContext(
+                cwd=link,
+                policy=policy.from_dict(policy.default_policy_dict()),
+                check_approvals=False,
+            )
+            path = os.path.join(link, "settings.json")
+            for word in ("rev-parse", "symbolic-ref"):
+                with self.subTest(link=link, word=word), self.slow(word):
+                    decision = engine.evaluate("Write", {"file_path": path}, ctx=ctx)
+                    self.assertEqual(decision.verdict, DENY)
+                    decision = engine.evaluate("Bash", {"command": "echo x > settings.json"}, ctx=ctx)
+                    self.assertEqual(decision.verdict, DENY)
+
     def test_too_complex_is_denied(self) -> None:
         for tail in ("(" * 8000, 'python -c "' + "'a/b' " * 20000 + '"'):
             started = time.monotonic()

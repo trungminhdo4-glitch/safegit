@@ -49,6 +49,10 @@ hidden in a footnote of the README.
    resolved in addition to the current directory, which always counts too; every
    other target makes state-dependent commands escalate. A
    directory change inside a sourced file or a program is not seen.
+7b. **When git does not answer in time** a rule that needs its answer says
+   `REQUIRE_OWNER` where a complete answer may have meant `DENY`. Paths on a share
+   of another host are matched by name only: links and 8.3 short names there stay
+   unseen, so writing to them needs the owner.
 8. **Aliases and functions.** `alias gs='git status'` or a shell function
    named `git` is not resolved from a command string. A command invoked
    through an alias is not recognised as git.

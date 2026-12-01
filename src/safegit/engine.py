@@ -460,18 +460,24 @@ def _guard_root(state: gitstate.RepoState, directory: str) -> str:
     """The repository root that repo-relative path rules need.
 
     A git that timed out must not switch those rules off, so without its answer
-    the root is the nearest directory that holds a ``.git`` entry.
+    the root is the nearest directory that holds a ``.git`` entry - of the place
+    a link leads to first, because that is where git would have looked.
     """
     if state.root or shellscope.is_remote_path(directory):
         return state.root
-    current = os.path.abspath(directory)
-    while True:
-        if os.path.lexists(os.path.join(current, ".git")):
-            return current
-        parent = os.path.dirname(current)
-        if parent == current:
-            return ""
-        current = parent
+    for resolve in (os.path.realpath, os.path.abspath):
+        try:
+            current = resolve(directory)
+        except (OSError, ValueError):
+            continue
+        while True:
+            if os.path.lexists(os.path.join(current, ".git")):
+                return current
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+    return ""
 
 
 def _state_for_path(ctx: EngineContext, path: str) -> gitstate.RepoState:
