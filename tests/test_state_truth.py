@@ -495,6 +495,29 @@ class FourthReviewFindings(RepoCase):
                     decision = engine.evaluate("Bash", {"command": "echo x > settings.json"}, ctx=ctx)
                     self.assertEqual(decision.verdict, DENY)
 
+    def test_a_slow_git_and_a_link_that_leads_out(self) -> None:
+        shared = os.path.join(self.dirty, "shared")
+        os.makedirs(shared)
+        hooks = os.path.join(self.clean, ".git", "hooks")
+        for name in os.listdir(hooks) if os.path.isdir(hooks) else ():
+            os.remove(os.path.join(hooks, name))
+        if os.path.isdir(hooks):
+            os.rmdir(hooks)
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", hooks, shared], check=True, capture_output=True)
+        else:
+            os.symlink(shared, hooks)
+            os.makedirs(os.path.join(self.clean, ".claude"))
+            self.write("dirty/settings.json", "{}")
+            os.symlink(
+                os.path.join(self.dirty, "settings.json"),
+                os.path.join(self.clean, ".claude", "settings.json"),
+            )
+        for word in ("rev-parse", "symbolic-ref", "no-such-word"):
+            with self.subTest(word=word), self.slow(word):
+                self.assertEqual(self.write_verdict(".git/hooks/pre-commit"), DENY)
+                self.assertEqual(self.write_verdict(".claude/settings.json"), DENY)
+
     def test_too_complex_is_denied(self) -> None:
         for tail in ("(" * 8000, 'python -c "' + "'a/b' " * 20000 + '"'):
             started = time.monotonic()

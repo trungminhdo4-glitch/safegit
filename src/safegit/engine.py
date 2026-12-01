@@ -460,8 +460,8 @@ def _guard_root(state: gitstate.RepoState, directory: str) -> str:
     """The repository root that repo-relative path rules need.
 
     A git that timed out must not switch those rules off, so without its answer
-    the root is the nearest directory that holds a ``.git`` entry - of the place
-    a link leads to first, because that is where git would have looked.
+    the root is the nearest directory that holds a ``.git`` entry.  ``directory``
+    is the one git was asked in; links are followed first, as git does.
     """
     if state.root or shellscope.is_remote_path(directory):
         return state.root
@@ -480,8 +480,8 @@ def _guard_root(state: gitstate.RepoState, directory: str) -> str:
     return ""
 
 
-def _state_for_path(ctx: EngineContext, path: str) -> gitstate.RepoState:
-    """Probe the repository that owns ``path``.
+def _probe_directory(ctx: EngineContext, path: str) -> str:
+    """The directory to probe for the repository that owns ``path``.
 
     A write target usually does not exist yet, and neither may its parent
     directories, so we walk up to the nearest existing directory.  A ``.git``
@@ -491,7 +491,7 @@ def _state_for_path(ctx: EngineContext, path: str) -> gitstate.RepoState:
     """
     if shellscope.is_remote_path(path):
         # Policy that needs a repository root still applies to a remote target.
-        return _state_for(ctx, ctx.cwd)
+        return ctx.cwd
     candidate = os.path.abspath(path)
     if os.path.isfile(candidate):
         candidate = os.path.dirname(candidate)
@@ -500,8 +500,7 @@ def _state_for_path(ctx: EngineContext, path: str) -> gitstate.RepoState:
         if parent == candidate:
             break
         candidate = parent
-    candidate = _outside_git_dir(candidate)
-    return _state_for(ctx, candidate or ctx.cwd)
+    return _outside_git_dir(candidate) or ctx.cwd
 
 
 def _outside_git_dir(directory: str) -> str:
@@ -1179,8 +1178,9 @@ def _evaluate_file_action(
         if os.path.isabs(action.path)
         else os.path.join(_action_dir(ctx, action.cwd), action.path)
     )
-    state = _state_for_path(ctx, absolute)
-    reporoot = _guard_root(state, absolute)
+    probed = _probe_directory(ctx, absolute)
+    state = _state_for(ctx, probed)
+    reporoot = _guard_root(state, probed)
     relative, inside = _relative_to(absolute, reporoot)
     findings: list[Finding] = []
     limitations: list[str] = []
