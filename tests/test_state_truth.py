@@ -433,6 +433,44 @@ class FourthReviewFindings(RepoCase):
             }
             self.assertEqual(len(roots), 2, command)
 
+    def test_unresolved_spellings_on_a_share_are_not_allowed(self) -> None:
+        if os.name != "nt":
+            self.skipTest("UNC paths")
+        for tail in (
+            ".claude\\x\\..\\settings.json",
+            ".claude.\\settings.json",
+            "GIT~1\\hooks\\pre-commit",
+            "notes.txt",
+        ):
+            path = "\\\\fileserver.example\\work\\repo\\" + tail
+            ctx = engine.EngineContext(
+                cwd=self.clean,
+                policy=policy.from_dict(policy.default_policy_dict()),
+                check_approvals=False,
+            )
+            decision = engine.evaluate("Write", {"file_path": path, "content": "x"}, ctx=ctx)
+            self.assertNotEqual(decision.verdict, ALLOW, path)
+        self.assertEqual(self.verdict("node -e \"// a\" // b"), ALLOW)
+
+    def test_nothing_is_changed_on_unanswered_questions(self) -> None:
+        for command in ("git checkout -f main && git push", "git checkout -f main; git push origin HEAD"):
+            self.write("clean/main", "x")
+            with self.subTest(command=command), self.slow("show-ref"), self.slow("rev-list"):
+                self.assertNotEqual(self.verdict(command), ALLOW)
+        with self.slow("rev-list"):
+            self.assertEqual(self.verdict("git status"), ALLOW)
+
+    def test_no_approval_without_a_known_repository(self) -> None:
+        ctx = engine.EngineContext(
+            cwd=self.clean, policy=policy.from_dict(policy.default_policy_dict())
+        )
+        with self.slow("symbolic-ref"), mock.patch.object(engine, "_try_approval") as approval:
+            decision = engine.evaluate(
+                "Bash", {"command": "echo x > .circleci/config.yml"}, ctx=ctx
+            )
+        self.assertEqual(decision.verdict, REQUIRE_OWNER)
+        approval.assert_not_called()
+
     def test_too_complex_is_denied(self) -> None:
         for tail in ("(" * 8000, 'python -c "' + "'a/b' " * 20000 + '"'):
             started = time.monotonic()

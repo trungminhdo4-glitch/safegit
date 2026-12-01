@@ -24,6 +24,8 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 * Classifying one command is bounded to 2.5 s; `COMMAND_TOO_COMPLEX` is denied.
+* When git does not answer in time, no state-changing git command is allowed and no
+  approval is used. Writing to a share of another host needs the owner.
 * When git does not answer in time, state rules escalate (`REQUIRE_OWNER`) where a
   complete answer may have meant `DENY`.
 

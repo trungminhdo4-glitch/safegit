@@ -173,6 +173,11 @@ def is_remote_path(path: str) -> bool:
     )
 
 
+def names_remote_file(path: str) -> bool:
+    """A file on a share of another host (not just text starting with ``//``)."""
+    return is_remote_path(path) and bool(re.match(r"[\\/]{2}[^\\/\s]+[\\/]+[^\\/\s]", path))
+
+
 def _unc_host(path: str) -> str:
     if os.name != "nt":
         return ""

@@ -143,6 +143,8 @@ class ProbeBudget:
 
     def __init__(self, seconds: float = DEFAULT_BUDGET_SECONDS) -> None:
         self.seconds = max(seconds, MIN_TIMEOUT_SECONDS)
+        # Set once git left a question of this decision open.
+        self.unanswered = False
         self._start = time.monotonic()
 
     @property
@@ -186,6 +188,18 @@ def decision_budget(seconds: float = DEFAULT_BUDGET_SECONDS) -> Iterator[ProbeBu
         _DECISION_BUDGET.reset(token)
 
 
+def decision_is_incomplete() -> bool:
+    """True when git did not answer something the current decision asked."""
+    budget = _DECISION_BUDGET.get()
+    return budget is not None and budget.unanswered
+
+
+def _unanswered() -> None:
+    budget = _DECISION_BUDGET.get()
+    if budget is not None:
+        budget.unanswered = True
+
+
 def run_git(
     args: list[str],
     *,
@@ -198,6 +212,7 @@ def run_git(
     for limit in (budget, _DECISION_BUDGET.get()):
         if limit is not None:
             if limit.exhausted:
+                _unanswered()
                 return (-4, "", STATE_REASON_BUDGET)
             timeout = limit.clamp(timeout)
     command = [
@@ -215,8 +230,10 @@ def run_git(
     except FileNotFoundError:
         return (-2, "", "git executable not found")
     except subprocess.TimeoutExpired:
+        _unanswered()
         return (-1, "", "timeout")
     except OSError as exc:
+        _unanswered()
         return (-3, "", str(exc)[:MAX_STDERR_CHARS])
     finally:
         shellscope.extend_deadline(time.monotonic() - started)

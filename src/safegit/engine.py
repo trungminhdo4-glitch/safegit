@@ -394,7 +394,7 @@ def _path_views(
     views = [(relative, absolute)]
     if shellscope.is_remote_path(absolute):
         # Never resolved, so any of its directories may be a repository root.
-        parts = [part for part in re.split(r"[\\/]+", absolute) if part]
+        parts = [part for part in re.split(r"[\\/]+", os.path.abspath(absolute)) if part]
         return views + [("/".join(parts[at:]), absolute) for at in range(1, len(parts))]
     try:
         resolved = os.path.realpath(absolute)
@@ -882,6 +882,8 @@ def _conservative_path_findings(
     for step, token in enumerate(tokens):
         shellscope.check_deadline(step << 8)
         absolute = token if os.path.isabs(token) else os.path.join(ctx.cwd, token)
+        if writes and shellscope.names_remote_file(absolute):
+            findings.append(_remote_write_finding(token, raw))
         relative, inside = _relative_to(absolute, reporoot)
         views = _path_views(absolute, relative, reporoot)
         if _views_match_secret(views, policy.secret_paths):
@@ -1149,6 +1151,19 @@ def _path_finding(
     return None
 
 
+def _remote_write_finding(path: str, action: str) -> Finding:
+    """A path on another host is never resolved: links and short names stay unseen."""
+    return Finding(
+        rule_id=policy_module.FS_PROTECTED_WRITE,
+        verdict=REQUIRE_OWNER,
+        reason_code=REASON_UNKNOWN_PATH,
+        message="Write to a network share that was not resolved: %s" % path,
+        action=action,
+        evidence={"path": path},
+        limitations=["REMOTE_PATH_NOT_PROBED"],
+    )
+
+
 def _evaluate_file_action(
     action: adapters.FileAction, *, ctx: EngineContext
 ) -> tuple[list[Finding], list[str]]:
@@ -1195,6 +1210,8 @@ def _evaluate_file_action(
         )
         return findings, limitations
 
+    if shellscope.names_remote_file(absolute):
+        findings.append(_remote_write_finding(action.path, action.path))
     views = _path_views(absolute, relative, reporoot)
     if _views_match_secret(views, policy.secret_paths):
         findings.append(
@@ -2338,14 +2355,34 @@ def _evaluate(
             out_of_scope=call.out_of_scope,
         )
 
-    verdict = most_restrictive(*[finding.verdict for finding in all_findings])
     if last_base and "repo" not in evidence:
         # Approvals and receipts are bound to the repository the command runs in.
         evidence["repo"] = _state_for(ctx, last_base).to_dict()
+    incomplete = gitstate.decision_is_incomplete()
+    if incomplete and any(
+        finding.verdict == ALLOW
+        and finding.rule_id.startswith("git.")
+        and finding.rule_id != gitop.RULE_NON_DESTRUCTIVE
+        for finding in all_findings
+    ):
+        # Allowed on the strength of answers that git did not give.
+        all_findings.append(
+            Finding(
+                rule_id="git.state",
+                verdict=UNKNOWN,
+                reason_code=REASON_UNKNOWN_STATE,
+                message="git did not answer in time; the command changes state",
+                action=call.tool_name,
+            )
+        )
+    verdict = most_restrictive(*[finding.verdict for finding in all_findings])
 
     approved_rule = ""
     approval_id = ""
-    if verdict == REQUIRE_OWNER and ctx.check_approvals:
+    if verdict == REQUIRE_OWNER and ctx.check_approvals and incomplete:
+        # The repository an approval is bound to is not known for certain.
+        limitations.append("APPROVAL_NOT_APPLICABLE_INCOMPLETE_STATE")
+    elif verdict == REQUIRE_OWNER and ctx.check_approvals:
         approved_rule, approval_id, approval_limitations = _try_approval(
             all_findings, ctx=ctx, evidence=evidence
         )
