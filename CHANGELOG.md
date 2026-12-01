@@ -19,6 +19,8 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   findings; it never removes one.
 * Repo-relative path rules stay on when git does not answer in time; the root is
   then the nearest directory with a `.git` entry.
+* `git checkout|restore|reset TREE -- path`, `git worktree add`, `git init` and
+  `git clone` are judged by the guarded files they write.
 * UNC paths that only appear in a command are no longer resolved.
 
 ### Changed

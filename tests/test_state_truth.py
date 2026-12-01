@@ -380,6 +380,62 @@ class ReadersStayFree(RepoCase):
                 self.assertNotEqual(self.verdict(command), ALLOW)
 
 
+class GitWritesGuardedFiles(RepoCase):
+    def setUp(self) -> None:
+        super().setUp()
+        git(self.clean, "checkout", "-q", "-b", "old")
+        for name in (".claude/settings.json", ".github/workflows/ci.yml", "sub/b"):
+            os.makedirs(os.path.dirname(os.path.join(self.clean, name)), exist_ok=True)
+            self.write("clean/" + name, "weak\n")
+        git(self.clean, "add", "-A")
+        git(self.clean, "commit", "-qm", "weak")
+        git(self.clean, "checkout", "-q", "agent/work")
+
+    def test_guarded(self) -> None:
+        for command in (
+            "git checkout old -- .claude/settings.json",
+            "git checkout old .claude/settings.json",
+            "git checkout old -- .claude",
+            "git checkout old -- .github",
+            "git checkout old -- .",
+            "git checkout old -- :/",
+            "git checkout old -- ':(top).claude/settings.json'",
+            "git checkout old -- '.cl*'",
+            "git restore --source=old .claude/settings.json",
+            "git restore -s old -- .claude",
+            "git restore -sold .",
+            "git restore -s --output=pwned .",
+            "git reset old -- .claude/settings.json",
+            "git checkout nowhere -- .claude/settings.json",
+            "git worktree add .claude/hooks/w",
+            "git worktree add -b x .git/hooks/w old",
+            "git init .claude/hooks/q",
+            "git clone ../dirty .claude/hooks/c",
+            "cd sub && git checkout old -- ../.claude/settings.json",
+            "git -C sub checkout old -- ../.claude",
+        ):
+            with self.subTest(command=command):
+                self.assertNotEqual(self.verdict(command), ALLOW)
+
+    def test_a_tree_is_never_an_option_of_our_own_git(self) -> None:
+        self.verdict("git restore -s --output=pwned .")
+        self.assertFalse(os.path.exists(os.path.join(self.clean, "pwned")))
+
+    def test_free(self) -> None:
+        for command in (
+            "git checkout old -- sub/b",
+            "git checkout old",
+            "git checkout -b .claude-notes",
+            "git checkout HEAD -- sub/b",
+            "git restore --source=old sub",
+            "git worktree add ../wt old",
+            "git init ../fresh",
+            "git reset old",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.verdict(command), ALLOW)
+
+
 class FourthReviewFindings(RepoCase):
     """The fourth review: the limits themselves must not switch a rule off."""
 
@@ -449,8 +505,19 @@ class FourthReviewFindings(RepoCase):
                 check_approvals=False,
             )
             decision = engine.evaluate("Write", {"file_path": path, "content": "x"}, ctx=ctx)
-            self.assertNotEqual(decision.verdict, ALLOW, path)
+            wanted = REQUIRE_OWNER if tail == "notes.txt" else DENY
+            self.assertEqual(decision.verdict, wanted, path)
         self.assertEqual(self.verdict("node -e \"// a\" // b"), ALLOW)
+
+    def test_a_decoy_does_not_hide_the_repository(self) -> None:
+        os.makedirs(os.path.join(self.clean, ".claude", ".git"))
+        with self.slow("rev-parse"):
+            self.assertEqual(self.write_verdict(".claude/settings.json"), DENY)
+
+    def test_stashes_that_were_not_counted_are_kept(self) -> None:
+        with self.slow("stash"):
+            for command in ("git stash clear", "git stash drop"):
+                self.assertNotEqual(self.verdict(command), ALLOW)
 
     def test_nothing_is_changed_on_unanswered_questions(self) -> None:
         for command in ("git checkout -f main && git push", "git checkout -f main; git push origin HEAD"):

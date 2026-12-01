@@ -1297,6 +1297,73 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
     return ops
 
 
+@dataclasses.dataclass(frozen=True)
+class WrittenPath:
+    path: str
+    # The pathspec as written, for git itself.
+    spec: str
+    from_top: bool = False
+
+
+def _pathspec(spec: str) -> WrittenPath:
+    """``:/x`` and ``:(top)x`` start at the repository root."""
+    if spec.startswith(":("):
+        magic, _, path = spec[2:].partition(")")
+        return WrittenPath(path, spec, "top" in magic.split(","))
+    if spec.startswith(":/"):
+        return WrittenPath(spec[2:], spec, True)
+    return WrittenPath(spec, spec)
+
+
+def written_paths(invocation: GitInvocation) -> tuple[str, list[WrittenPath]]:
+    """``(tree, paths)`` a command writes from a tree, or paths it creates.
+
+    Restoring from the index or HEAD is left out: that is what is committed or
+    staged already.
+    """
+    tokens = list(invocation.tokens)
+    if len(tokens) < 2:
+        return "", []
+    subcommand, rest = tokens[0], tokens[1:]
+    before, after = rest, None
+    if "--" in rest:
+        at = rest.index("--")
+        before, after = rest[:at], rest[at + 1 :]
+    plain = [token for token in before if not token.startswith("-")]
+    if subcommand in ("checkout", "reset"):
+        if any(token in ("-b", "-B", "--orphan") for token in before):
+            return "", []
+        source = plain[0] if plain else ""
+        paths = plain[1:] + (after or [])
+        from_tree = bool(source) and source not in ("HEAD", "@")
+        return (source, [_pathspec(path) for path in paths]) if from_tree else ("", [])
+    if subcommand == "restore":
+        source = ""
+        paths = []
+        index = 0
+        while index < len(before):
+            token = before[index]
+            if token in ("-s", "--source") and index + 1 < len(before):
+                source = before[index + 1]
+                index += 1
+            elif token.startswith("--source="):
+                source = token.partition("=")[2]
+            elif token.startswith("-s") and not token.startswith("--"):
+                source = token[2:].lstrip("=")
+            elif not token.startswith("-"):
+                paths.append(token)
+            index += 1
+        paths += after or []
+        from_tree = bool(source) and source not in ("HEAD", "@")
+        return (source, [_pathspec(path) for path in paths]) if from_tree else ("", [])
+    if subcommand in ("init", "clone") or (
+        subcommand in ("worktree", "submodule") and plain[:1] in (["add"], ["move"])
+    ):
+        values = [token.partition("=")[2] for token in before if token.startswith("--") and "=" in token]
+        return "", [WrittenPath(path, path) for path in plain + (after or []) + values if path]
+    return "", []
+
+
 def classify(invocation: GitInvocation) -> GitOp:
     """Return the primary (first) operation rule of an invocation."""
     ops = classify_all(invocation)

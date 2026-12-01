@@ -456,6 +456,17 @@ def _state_for(ctx: EngineContext, directory: str) -> gitstate.RepoState:
     )
 
 
+def _is_git_entry(path: str) -> bool:
+    """What git accepts: a repository directory, or a file that names one."""
+    if os.path.isdir(path):
+        return all(os.path.lexists(os.path.join(path, name)) for name in ("HEAD", "objects", "refs"))
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(8) == b"gitdir: "
+    except OSError:
+        return False
+
+
 def _guard_root(state: gitstate.RepoState, directory: str) -> str:
     """The repository root that repo-relative path rules need.
 
@@ -471,7 +482,7 @@ def _guard_root(state: gitstate.RepoState, directory: str) -> str:
         except (OSError, ValueError):
             continue
         while True:
-            if os.path.lexists(os.path.join(current, ".git")):
+            if _is_git_entry(os.path.join(current, ".git")):
                 return current
             parent = os.path.dirname(current)
             if parent == current:
@@ -1116,13 +1127,66 @@ def _scoped_path_findings(
     return findings
 
 
+def _git_write_findings(
+    invocation: gitop.GitInvocation, directory: str, *, ctx: EngineContext
+) -> list[Finding]:
+    """Guarded files that a git command itself would create or overwrite."""
+    source, targets = gitop.written_paths(invocation)
+    if not targets:
+        return []
+    raw = invocation.describe()
+    root = _guard_root(_state_for(ctx, directory), directory)
+    findings = []
+    for target in targets:
+        absolute = os.path.join(root if target.from_top and root else directory, target.path)
+        found = _path_finding(absolute, target.path, raw, ctx=ctx, root=root)
+        if found is None and target.path not in ("", "."):
+            found = _guarded_below(absolute, target.path, raw, ctx=ctx, root=root)
+        if found is not None:
+            findings.append(found)
+    if source.startswith("-"):
+        # Never hand it to git: "--output=x" would be an option there.
+        return findings + [_parse_finding(["OPTION_AS_TREE"], raw)]
+    if source and root and not findings:
+        # A whole tree or a pattern: ask which files differ from the source.
+        code, out, _ = gitstate.run_git(
+            ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", source, "--"]
+            + [target.spec for target in targets],
+            cwd=directory,
+            timeout=ctx.timeout,
+            env=gitstate.build_env(),
+            git_executable=ctx.git_executable,
+        )
+        for name in out.split("\0") if code == 0 else ():
+            found = _path_finding(os.path.join(root, name), name, raw, ctx=ctx, root=root)
+            if name and found is not None:
+                findings.append(found)
+    return findings
+
+
+def _guarded_below(
+    absolute: str, token: str, raw: str, *, ctx: EngineContext, root: str
+) -> Finding | None:
+    """``.claude`` or ``.github``: the target contains guarded files."""
+    relative, inside = _relative_to(absolute, root)
+    if not inside or relative == ".":
+        return None
+    prefix = _fold(relative.replace("\\", "/")).rstrip("/") + "/"
+    for patterns in (ctx.policy.protected_paths, ctx.policy.ci_paths):
+        for pattern in patterns:
+            if _fold(pattern).startswith(prefix):
+                literal = re.split(r"[*?\[]", pattern)[0].rstrip("/")
+                name = literal if literal != prefix.rstrip("/") else literal + "/x"
+                return _path_finding(os.path.join(root, name), token, raw, ctx=ctx, root=root)
+    return None
+
+
 def _path_finding(
-    absolute: str, token: str, raw: str, *, ctx: EngineContext
+    absolute: str, token: str, raw: str, *, ctx: EngineContext, root: str | None = None
 ) -> Finding | None:
     """The guarded-path finding for one possible write target, if any."""
     policy = ctx.policy
-    state = _state_for(ctx, ctx.cwd)
-    reporoot = _guard_root(state, ctx.cwd)
+    reporoot = _guard_root(_state_for(ctx, ctx.cwd), ctx.cwd) if root is None else root
     relative, inside = _relative_to(absolute, reporoot)
     views = _path_views(absolute, relative, reporoot)
     if _views_match_secret(views, policy.secret_paths):
@@ -1156,11 +1220,19 @@ def _path_finding(
     return None
 
 
+_SHORT_NAME = re.compile(r"~\d")
+
+
 def _remote_write_finding(path: str, action: str) -> Finding:
     """A path on another host is never resolved: links and short names stay unseen."""
+    disguised = any(
+        _SHORT_NAME.search(part) or (part.strip(".") and part[-1] in ". ")
+        for part in re.split(r"[\\/]+", path)
+        if part
+    )
     return Finding(
         rule_id=policy_module.FS_PROTECTED_WRITE,
-        verdict=REQUIRE_OWNER,
+        verdict=DENY if disguised else REQUIRE_OWNER,
         reason_code=REASON_UNKNOWN_PATH,
         message="Write to a network share that was not resolved: %s" % path,
         action=action,
@@ -2007,6 +2079,7 @@ def _invocation_findings(
         predicted_state = dataclasses.replace(
             invocation_state, branch=effects.branch, upstream="", ahead=-1, behind=-1
         )
+    all_findings.extend(_git_write_findings(invocation, directory, ctx=ctx))
     ops = gitop.classify_all(invocation)
     for op in ops:
         findings, extra = _op_finding(
@@ -2148,6 +2221,12 @@ def _identity(invocation: gitop.GitInvocation) -> tuple[Any, ...]:
     )
 
 
+def _is_same_everywhere(invocation: gitop.GitInvocation) -> bool:
+    return not gitop.written_paths(invocation)[1] and all(
+        op.rule_id == gitop.RULE_NON_DESTRUCTIVE for op in gitop.classify_all(invocation)
+    )
+
+
 def _hinted_directory(
     invocation: gitop.GitInvocation, base: str, *, native: bool
 ) -> str:
@@ -2239,6 +2318,9 @@ def _added_findings(
     ]:
         # The same commands were already judged here, one by one and in order.
         everywhere = [directory for directory in everywhere if directory != base]
+    if all(_is_same_everywhere(invocation) for invocation in invocations):
+        # "cd x && git status": the verdict does not depend on the directory.
+        everywhere = [directory for directory in everywhere if directory == base]
     for invocation in invocations:
         for directory in everywhere:
             found, _ = _invocation_findings(
