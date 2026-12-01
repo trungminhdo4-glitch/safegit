@@ -335,10 +335,6 @@ _KNOWN_LONG_OPTIONS: dict[str, frozenset[str]] = {
     "branch": frozenset(
         {
             "--delete",
-            "--show-current",
-            "--no-color",
-            "--no-column",
-            "--ignore-case",
             "--force",
             "--move",
             "--copy",
@@ -362,7 +358,7 @@ _KNOWN_LONG_OPTIONS: dict[str, frozenset[str]] = {
             "--edit-description",
         }
     ),
-    "reflog": frozenset({ "--format", "--pretty", "--date", "--oneline", "--decorate", "--no-decorate","delete", "expire", "show", "exists"}),
+    "reflog": frozenset({"delete", "expire", "show", "exists"}),
     "gc": frozenset(
         {
             "--prune",
@@ -437,7 +433,7 @@ _KNOWN_LONG_OPTIONS: dict[str, frozenset[str]] = {
         }
     ),
     "stash": frozenset(
-        { "--format", "--pretty", "--date", "--oneline", "--decorate", "--no-decorate",
+        {
             "--include-untracked",
             "--all",
             "--keep-index",
@@ -1291,14 +1287,7 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             add(RULE_NON_DESTRUCTIVE, detail="pull integrates remote work")
 
     if not ops:
-        redirected = (
-            invocation.cwd_hint or invocation.git_dir_hint or invocation.work_tree_hint
-        )
-        if _harmless_form(subcommand, flags, positionals) and not (
-            subcommand == "mv" and (redirected or invocation.steps)
-        ):
-            add(RULE_NON_DESTRUCTIVE, detail="%s in a form that discards nothing" % subcommand)
-        elif subcommand in READ_ONLY_SUBCOMMANDS:
+        if subcommand in READ_ONLY_SUBCOMMANDS:
             add(RULE_NON_DESTRUCTIVE, detail="read-only git subcommand")
         elif subcommand in _KNOWN_BUT_UNCLASSIFIED:
             add(RULE_OTHER, detail="git subcommand without a specific rule")
@@ -1306,52 +1295,6 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             add(RULE_OTHER, detail="unrecognised git subcommand")
 
     return ops
-
-
-def _harmless_form(
-    subcommand: str, flags: frozenset[str], positionals: list[str]
-) -> bool:
-    """Forms of otherwise unclassified subcommands that cannot lose work.
-
-    Each entry lists the options that keep the form harmless; anything else
-    stays unclassified.
-    """
-    names = {flag.partition("=")[0] for flag in flags}
-    if subcommand == "mv":
-        # Without --force git refuses to overwrite.  A dotted component could
-        # be, or lead to, a guarded directory.
-        return (
-            len(positionals) >= 2
-            and names <= {"-v", "--verbose", "-k", "--"}
-            and not any(
-                part.startswith(".")
-                for operand in positionals
-                for part in re.split(r"[\\/]", operand)
-            )
-        )
-    if subcommand == "branch":
-        return 1 <= len(positionals) <= 2 and names <= {
-            "-q",
-            "--quiet",
-            "-t",
-            "--track",
-            "--no-track",
-        }
-    if subcommand == "bundle":
-        return bool(positionals) and positionals[0] in ("verify", "list-heads")
-    if subcommand == "apply":
-        return bool(names & {"--check", "--stat", "--numstat", "--summary"}) and names <= {
-            "--check",
-            "--stat",
-            "--numstat",
-            "--summary",
-            "-v",
-            "--verbose",
-            "--",
-        }
-    if subcommand == "hash-object":
-        return not names
-    return subcommand == "cherry" and not names
 
 
 def classify(invocation: GitInvocation) -> GitOp:

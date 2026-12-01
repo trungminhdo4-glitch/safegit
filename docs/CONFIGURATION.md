@@ -84,7 +84,6 @@ safegit policy show                      # effective policy + digest
 | `unknown_git_operations` | The ceiling for an `UNKNOWN` result: `ALLOW` (explicit), `DENY`, `REQUIRE_OWNER` (escalate), `UNKNOWN` (never improve automatically in binding mode, stay `UNKNOWN` in advisory mode) |
 | `protect_default_branch_commits` | `true` makes a plain `git commit` on a protected branch require the owner (default in `strict`) |
 | `guard_opaque_tools` | `true` turns opaque tools (MCP, unclassified) into `UNKNOWN` instead of out-of-scope `ALLOW` (default in `strict`) |
-| `opaque_programs` | `escalate` (default in every profile): `python tool.py` is `UNKNOWN`, because the program text is not part of the command. `inspect`: read the named program and judge its text like the inline `-c` form; a file that cannot be read, or that mentions a guarded path or a git command that would not be allowed, stays `UNKNOWN`. Imports and generated code are not followed - this is visibility, not isolation |
 | `commit_preflight.generated_paths` | Globs reported as generated artefacts in the preflight |
 | `approvals.store` | Explicit approval store path. Empty means `SAFEGIT_APPROVAL_STORE` or `~/.safegit/approvals.json` |
 | `approvals.require_interactive` | Reject approvals that were minted without a terminal |

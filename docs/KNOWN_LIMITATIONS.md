@@ -35,9 +35,9 @@ hidden in a footnote of the README.
 6. **Opaque indirection is reported, not understood.** `./deploy.sh`, `make
    release`, `npm test`, a `pip` script or an MCP tool that performs git
    operations internally is out of scope. An interpreter that is given a file
-   (`python run.py`) escalates to `UNKNOWN`, or is read first with
-   `opaque_programs: inspect`. Reading is not proof: imports, generated code,
-   encoded strings and a file changed after the decision are not seen.
+   (`python run.py`) escalates to `UNKNOWN`. SafeGit does not read scripts to
+   find out what they do: reading was tried and rejected in review, because
+   loaders, globs, imports and generated code run text that was not read.
 7. **Shell semantics are approximated.** The tokeniser handles quoting,
    escaping, chaining, command substitution and the common interpreter
    wrappers. It does not implement a full shell grammar: exotic constructs
@@ -46,7 +46,8 @@ hidden in a footnote of the README.
    unparseable input becomes `UNKNOWN`; it does not become `ALLOW`.
 7a. **Directories are followed as far as the text shows them.** `cd`, `pushd`,
    `Set-Location`, `git -C`, literal variables and literal `for` lists are
-   resolved; every other target makes state-dependent commands escalate. A
+   resolved in addition to the current directory, which always counts too; every
+   other target makes state-dependent commands escalate. A
    directory change inside a sourced file or a program is not seen.
 8. **Aliases and functions.** `alias gs='git status'` or a shell function
    named `git` is not resolved from a command string. A command invoked

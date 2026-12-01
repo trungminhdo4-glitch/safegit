@@ -15,22 +15,16 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   host timeout. A timeout now ends the process tree, and all git calls of one
   decision share one budget.
 * `safegit install claude` writes `"onFailure": "block"`.
+* What is understood of directories, variables and here-documents only adds
+  findings; no command is judged more mildly than before.
 * UNC paths that only appear in a command are no longer resolved.
 
 ### Changed
 
-* Plain bash texts (a small grammar with allow-listed programs, see `plain.py`) are
-  read exactly: quoted here-documents for `cat` and `git commit -F -`, comments and
-  quoted strings are data, `2>&1` and `/dev/null` are not writes, reading a guarded
-  path is not writing it. For every other text the previous rules apply unchanged
-  and the new reading only adds findings.
 * Classifying one command is bounded to 2.5 s (`COMMAND_TOO_COMPLEX` escalates).
-* `git mv` without `--force`, `git branch NAME`, `branch --show-current`,
-  `bundle verify`, `apply --check` and a few more harmless forms are classified.
 
 ### Added
 
-* Opt-in policy key `opaque_programs: inspect` (default `escalate`).
 * `safegit audit --friction`: why commands were blocked, from receipts only.
 * `safegit audit --verdict ALLOW|DENY|REQUIRE_OWNER|UNKNOWN` filters both
   tail output and whole-log summaries, in text or JSON.

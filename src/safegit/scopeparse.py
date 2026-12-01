@@ -2,8 +2,7 @@
 
 This parser understands more than :mod:`safegit.shellparse` - directory changes,
 variables, here-documents, program literals - but it still approximates a shell.
-Outside the plain grammar (:mod:`safegit.plain`) its results may therefore only
-*add* findings.
+Its results may therefore only *add* findings.
 """
 
 from __future__ import annotations
@@ -11,7 +10,7 @@ from __future__ import annotations
 import dataclasses
 import re
 
-from . import plain, shellscope
+from . import shellscope
 from .shellparse import (
     _INTERPRETER_PROGRAMS,
     _INVOKE_EXPRESSION,
@@ -248,18 +247,6 @@ def _without_here_strings(text: str) -> tuple[str, list[str]]:
     return "".join(out), bodies
 
 
-def from_plain(commands: list[plain.PlainCommand], dialect: str) -> ParseResult:
-    """The exact reading of a plain text (see :mod:`safegit.plain`)."""
-    parser = _Parser()
-    parser.add_plain(commands, _Pending("", 0, False, dialect, [], None, 0))
-    return parser._drain()
-
-
-def parse_code(code: str) -> ParseResult:
-    """Commands a program text may run, judged like an inline ``-c`` body."""
-    return _Parser().run_code(code)
-
-
 def opaque_reason(command: ParsedCommand) -> str:
     return "INTERPRETER_WITHOUT_COMMAND_FLAG:%s" % basename(command.argv[0])
 
@@ -271,7 +258,6 @@ class _Parser:
         self.truncated = False
         self.pending: list[_Pending] = []
         self.pipelines = 0
-        self.opaque: list[ParsedCommand] = []
         self.guesses: list[_Pending] = []
 
     def run(self, command: str, dialect: str) -> ParseResult:
@@ -280,39 +266,6 @@ class _Parser:
             command = command[:MAX_COMMAND_CHARS]
             self.truncated = True
         self.pending.append(_Pending(command, 0, False, dialect, [], None, 0))
-        return self._drain()
-
-    def add_plain(self, commands: list[plain.PlainCommand], item: _Pending) -> None:
-        steps = list(item.steps)
-        for command in commands:
-            if command.before not in ("&&", "|"):
-                steps = shellscope.loosen(steps)
-            if command.before != "|":
-                self.pipelines += 1
-            argv = list(command.argv)
-            parsed = ParsedCommand(
-                argv=tuple(argv),
-                raw=" ".join(argv),
-                nested_depth=item.depth,
-                dynamic=(False,) * len(argv),
-                steps=tuple(steps),
-                pipeline=self.pipelines,
-                heredocs=command.heredocs,
-                outputs=command.outputs,
-            )
-            if argv[0] == "cd":
-                self.commands.append(parsed)
-                kind = shellscope.STEP_MAYBE if command.before == "||" else shellscope.STEP_SURE
-                steps.append((kind, argv[1]))
-            elif argv[0] in _INTERPRETERS:
-                self._parse_interpreter(parsed, argv[0], item, steps, [])
-            else:
-                self.commands.append(parsed)
-
-    def run_code(self, code: str) -> ParseResult:
-        if len(code) > MAX_COMMAND_CHARS * 3:
-            return ParseResult([], ["COMMAND_TOO_LONG_TRUNCATED"], truncated=True)
-        self._nest_code(code, _Pending("", 0, False, DIALECT_BASH, [], None, 0), [])
         return self._drain()
 
     def _drain(self) -> ParseResult:
@@ -335,7 +288,6 @@ class _Parser:
             commands=self.commands,
             unknown_reasons=self.unknown_reasons,
             truncated=self.truncated,
-            opaque=self.opaque,
         )
 
     def _unknown(self, reason: str, *, is_code: bool) -> None:
@@ -653,8 +605,6 @@ class _Parser:
         if body is None:
             if reason is None and _prints_information_only(tokens):
                 return
-            if reason is None and not item.is_code:
-                self.opaque.append(command)
             self._unknown(reason or opaque_reason(command), is_code=item.is_code)
             return
         if is_code:

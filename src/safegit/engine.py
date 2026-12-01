@@ -26,7 +26,7 @@ import stat
 import time
 from typing import Any
 
-from . import adapters, approvals, gitop, gitstate, plain, policy as policy_module, programs, scopeparse, secretscan, sequence, shellparse, shellscope
+from . import adapters, approvals, gitop, gitstate, policy as policy_module, scopeparse, secretscan, sequence, shellparse, shellscope
 from .verdicts import (
     ALLOW,
     DENY,
@@ -237,8 +237,6 @@ class EngineContext:
     state_cache: dict[str, gitstate.RepoState] = dataclasses.field(default_factory=dict)
     # One content-scan budget per decision; set when the first commit is seen.
     scan_deadline: float = 0.0
-    # One program-inspection budget per decision, likewise.
-    inspect_deadline: float = 0.0
 
     @property
     def store_path(self) -> Any:
@@ -908,6 +906,10 @@ def _conservative_path_findings(
 
 
 _GIT_PROGRAMS = frozenset({"git", "git.exe"})
+# Programs that only read and print.
+_READERS = frozenset(
+    "cd echo printf ls cat grep head tail wc pwd true false sleep date".split()
+)
 # The only sed scripts that are certain to print and do nothing else.
 _SED_PRINT = re.compile(r"^(?:\d+|\$)?(?:,(?:\d+|\$))?p$")
 
@@ -939,28 +941,22 @@ def _is_write_command(command: shellparse.ParsedCommand) -> bool:
             word.startswith(("--output", "-o", "--upload-pack", "--exec", "-c", "--config"))
             for word in command.argv[1:]
         )
-    return program not in plain.READERS
+    return program not in _READERS
 
 
 def _output_targets(command: shellparse.ParsedCommand) -> list[str]:
-    if command.outputs is not None:
-        return list(command.outputs)
     return shellscope.redirect_targets(command.raw)
 
 
 def _path_tokens(
-    commands: list[shellparse.ParsedCommand], *, everywhere: list[str] | None
+    commands: list[shellparse.ParsedCommand], *, everywhere: list[str]
 ) -> list[tuple[str, shellparse.ParsedCommand]]:
     """Extract path-like tokens, including paths inside interpreter bodies."""
     tokens: list[tuple[str, shellparse.ParsedCommand]] = []
     for command in commands:
         program = shellparse.basename(command.argv[0]) if command.argv else ""
         words = list(command.argv[1:]) + _output_targets(command)
-        changed_directory = (
-            len(everywhere) > 1
-            if everywhere is not None
-            else any(step[0] != shellscope.STEP_UNKNOWN for step in command.steps)
-        )
+        changed_directory = len(everywhere) > 1
         for token in words:
             if token.startswith("-"):
                 continue
@@ -1013,7 +1009,7 @@ def _scoped_path_findings(
     *,
     ctx: EngineContext,
     base: str,
-    everywhere: list[str] | None,
+    everywhere: list[str],
 ) -> list[Finding]:
     """Guarded paths written by the commands of ``parsed``.
 
@@ -1065,18 +1061,6 @@ def _scoped_path_findings(
                 if any(finding.verdict == DENY for finding in findings):
                     return findings
     return findings
-
-
-def _read_references(
-    parsed: shellparse.ParseResult, *, ctx: EngineContext, base: str
-) -> list[str]:
-    warnings: list[str] = []
-    for token, _command in _path_tokens(parsed.commands, everywhere=[base]):
-        absolute = token if os.path.isabs(token) else os.path.join(base, token)
-        relative, _inside = _relative_to(absolute, base)
-        if _views_match([(relative, absolute)], ctx.policy.protected_paths):
-            warnings.append("PROTECTED_PATH_REFERENCED_READ_ONLY:%s" % token)
-    return warnings
 
 
 def _path_finding(
@@ -2039,20 +2023,9 @@ def _command_findings(
 ) -> tuple[list[Finding], list[str]]:
     """Judge everything one shell text runs.
 
-    Plain text is judged exactly.  For all other text the conservative reading
-    decides and whatever the scoped reading understands is added to it: what
-    is only approximately understood never removes a finding.
+    The conservative reading decides and whatever the scoped reading understands
+    is added to it: what is only approximately understood never removes a finding.
     """
-    commands = plain.recognise(command, dialect)
-    if commands is not None:
-        return _judge_plain(
-            scopeparse.from_plain(commands, dialect),
-            command,
-            base=base,
-            ctx=ctx,
-            effects_by_repo=effects_by_repo,
-            evidence=evidence,
-        )
     parsed = shellparse.parse(command, dialect)
     findings: list[Finding] = []
     limitations: list[str] = []
@@ -2131,7 +2104,7 @@ def _added_findings(
     ctx: EngineContext,
     evidence: dict[str, Any],
 ) -> tuple[list[Finding], list[str]]:
-    """Findings from the scoped reading of a text that is not plain.
+    """Findings from the scoped reading of a text.
 
     The order of commands is not relied upon (functions, loops, conditions): a
     command may run in every directory the text changes to, in text order, and
@@ -2202,110 +2175,6 @@ def _is_same_repository(command: shellparse.ParsedCommand) -> bool:
     return bool(_TOPLEVEL.match(command.raw.strip()))
 
 
-def _judge_plain(
-    parsed: shellparse.ParseResult,
-    command: str,
-    *,
-    base: str,
-    ctx: EngineContext,
-    effects_by_repo: dict[str, sequence.Effects],
-    evidence: dict[str, Any],
-) -> tuple[list[Finding], list[str]]:
-    """The exact judgement of a plain text."""
-    findings: list[Finding] = []
-    limitations: list[str] = []
-    unknown_reasons = list(parsed.unknown_reasons)
-    if parsed.opaque and ctx.policy.opaque_programs == policy_module.OPAQUE_INSPECT:
-        cleared, extra = _inspect_programs(parsed, base=base, ctx=ctx)
-        for reason in cleared:
-            unknown_reasons.remove(reason)
-        limitations.extend(extra)
-    if unknown_reasons:
-        limitations.extend(unknown_reasons)
-        findings.append(_parse_finding(unknown_reasons, command))
-    path_findings = _scoped_path_findings(parsed, command, ctx=ctx, base=base, everywhere=None)
-    findings.extend(path_findings)
-    if not path_findings:
-        limitations.extend(_read_references(parsed, ctx=ctx, base=base))
-    invocations = gitop.resolve_invocations(parsed)
-    if not invocations and not path_findings:
-        evidence.setdefault("scope", "no_guarded_action")
-    for invocation in invocations:
-        steps = list(invocation.steps)
-        if invocation.cwd_hint:
-            steps.append((shellscope.STEP_SURE, invocation.cwd_hint))
-        directories, unknown = shellscope.resolve_directories(steps, base)
-        for directory in directories:
-            found, extra = _invocation_findings(
-                invocation,
-                directory,
-                ctx=ctx,
-                effects_by_repo=effects_by_repo,
-                command_text=command,
-                evidence=evidence,
-            )
-            findings.extend(found)
-            limitations.extend(extra)
-        if unknown:
-            findings.extend(_unknown_directory_findings(invocation, policy=ctx.policy))
-            limitations.append("DIRECTORY_ONLY_KNOWN_AT_RUN_TIME")
-    return findings, limitations
-
-
-def _inspect_programs(
-    parsed: shellparse.ParseResult, *, base: str, ctx: EngineContext
-) -> tuple[list[str], list[str]]:
-    """Read the programs a plain command names and judge their text.
-
-    Returns the parse reasons that no longer apply.  Text that mentions a
-    guarded path or a git command that would not be allowed keeps its reason:
-    whether it really does that is not decidable here.
-    """
-    cleared: list[str] = []
-    limitations: list[str] = []
-    for command in parsed.opaque:
-        directories, unknown = shellscope.resolve_directories(command.steps, base)
-        if not ctx.inspect_deadline:
-            ctx.inspect_deadline = time.monotonic() + programs.MAX_INSPECT_SECONDS
-        if unknown or len(directories) != 1 or time.monotonic() > ctx.inspect_deadline:
-            continue
-        found = programs.locate(command, parsed, directories[0])
-        if found is None:
-            continue
-        if not all(
-            time.monotonic() <= ctx.inspect_deadline
-            and _code_is_clear(program.text, directories[0], ctx=ctx)
-            for program in found
-        ):
-            continue
-        cleared.append(scopeparse.opaque_reason(command))
-        limitations.append(programs.LIMITATION)
-    return cleared, limitations
-
-
-def _code_is_clear(text: str, directory: str, *, ctx: EngineContext) -> bool:
-    """True when program text mentions nothing that the guard would stop."""
-    policy = ctx.policy
-    inner = scopeparse.parse_code(text)
-    if inner.unknown_reasons:
-        return False
-    for invocation in gitop.resolve_invocations(inner):
-        if invocation.dynamic_args or _unknown_directory_findings(invocation, policy=policy):
-            return False
-    if _anchor_findings(text, policy=policy, writes=True, reporoot=directory):
-        return False
-    for step, literal in enumerate(_QUOTED_SUBSTRING_RE.findall(text)):
-        shellscope.check_deadline(step << 8)
-        views = [(literal, literal)]
-        if (
-            _views_match_secret(views, policy.secret_paths)
-            or _views_match(views, policy.ci_paths)
-            or _views_match(views, policy.protected_paths)
-        ):
-            return False
-    return True
-
-
 def _evaluate(
     tool_name: str,
     tool_args: dict[str, Any] | None,
@@ -2324,7 +2193,6 @@ def _evaluate(
 
     effects_by_repo: dict[str, sequence.Effects] = {}
     ctx.scan_deadline = 0.0
-    ctx.inspect_deadline = 0.0
     for action in call.actions:
         if isinstance(action, adapters.FileAction):
             findings, extra = _evaluate_file_action(action, ctx=ctx)

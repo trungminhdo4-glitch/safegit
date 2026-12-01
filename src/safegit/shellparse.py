@@ -148,8 +148,6 @@ class ParsedCommand:
     pipeline: int = 0
     # Here-document bodies this command reads.
     heredocs: tuple[str, ...] = ()
-    # Output files when known exactly, None when ``raw`` has to be searched.
-    outputs: tuple[str, ...] | None = None
 
     @property
     def program(self) -> str:
@@ -163,8 +161,6 @@ class ParseResult:
     commands: list[ParsedCommand]
     unknown_reasons: list[str]
     truncated: bool = False
-    # Interpreter commands whose program text is not part of the string.
-    opaque: list[ParsedCommand] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> dict[str, object]:
         return {
