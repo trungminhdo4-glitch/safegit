@@ -403,6 +403,11 @@ class GitWritesGuardedFiles(RepoCase):
             "git checkout old -- '.cl*'",
             "git restore --source=old .claude/settings.json",
             "git restore -s old -- .claude",
+            "git restore -Wsold .claude/settings.json",
+            "git restore --sour old .claude/settings.json",
+            "git restore --source=old --pathspec-from-file=list",
+            "git init --separate-git-dir .git/x ../y",
+            "git clone ../dirty .claude/hooks/c -b main",
             "git restore -sold .",
             "git restore -s --output=pwned .",
             "git reset old -- .claude/settings.json",
@@ -421,6 +426,35 @@ class GitWritesGuardedFiles(RepoCase):
         self.verdict("git restore -s --output=pwned .")
         self.assertFalse(os.path.exists(os.path.join(self.clean, "pwned")))
 
+    def test_a_rename_does_not_hide_a_file(self) -> None:
+        git(self.clean, "checkout", "-q", "old")
+        os.makedirs(os.path.join(self.clean, "moved"))
+        git(self.clean, "mv", ".claude/settings.json", "moved/renamed.json")
+        git(self.clean, "commit", "-qm", "rename")
+        self.assertNotEqual(self.verdict("git checkout old~1 -- '*.json'"), ALLOW)
+
+    def test_judging_runs_no_hook_and_leaves_the_index_alone(self) -> None:
+        self.write("clean/.git/hooks/post-index-change", "#!/bin/sh\ntouch ../hook-ran\n")
+        os.chmod(os.path.join(self.clean, ".git", "hooks", "post-index-change"), 0o755)
+        os.utime(os.path.join(self.clean, "a"), (1, 1))
+        index = os.path.join(self.clean, ".git", "index")
+        with open(index, "rb") as handle:
+            before = handle.read()
+        self.verdict("git checkout old -- .")
+        with open(index, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+        self.assertFalse(os.path.exists(os.path.join(self.top, "hook-ran")))
+
+    def test_many_changed_files_are_judged_in_time(self) -> None:
+        git(self.clean, "checkout", "-q", "old")
+        os.makedirs(os.path.join(self.clean, "many"))
+        for number in range(1500):
+            self.write("clean/many/f%d" % number, str(number))
+        git(self.clean, "add", "-A")
+        git(self.clean, "commit", "-qm", "many")
+        git(self.clean, "checkout", "-q", "agent/work")
+        self.assertEqual(self.verdict("git checkout old -- many"), ALLOW)
+
     def test_free(self) -> None:
         for command in (
             "git checkout old -- sub/b",
@@ -429,6 +463,8 @@ class GitWritesGuardedFiles(RepoCase):
             "git checkout HEAD -- sub/b",
             "git restore --source=old sub",
             "git worktree add ../wt old",
+            "git worktree add ../wt-x -b feature/credentials",
+            "git worktree add ../wt-y feature/credentials",
             "git init ../fresh",
             "git reset old",
         ):
@@ -511,6 +547,12 @@ class FourthReviewFindings(RepoCase):
 
     def test_a_decoy_does_not_hide_the_repository(self) -> None:
         os.makedirs(os.path.join(self.clean, ".claude", ".git"))
+        self.assertFalse(engine._is_git_entry(os.path.join(self.clean, ".claude", ".git")))
+        linked = os.path.join(self.top, "linked")
+        os.makedirs(linked)
+        for name in ("HEAD", "commondir"):
+            self.write("linked/" + name, "x")
+        self.assertTrue(engine._is_git_entry(linked))
         with self.slow("rev-parse"):
             self.assertEqual(self.write_verdict(".claude/settings.json"), DENY)
 

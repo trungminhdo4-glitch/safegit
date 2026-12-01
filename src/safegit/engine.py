@@ -458,6 +458,8 @@ def _state_for(ctx: EngineContext, directory: str) -> gitstate.RepoState:
 
 def _is_git_entry(path: str) -> bool:
     """What git accepts: a repository directory, or a file that names one."""
+    if os.path.isfile(os.path.join(path, "commondir")):
+        return os.path.lexists(os.path.join(path, "HEAD"))
     if os.path.isdir(path):
         return all(os.path.lexists(os.path.join(path, name)) for name in ("HEAD", "objects", "refs"))
     try:
@@ -1148,20 +1150,37 @@ def _git_write_findings(
         # Never hand it to git: "--output=x" would be an option there.
         return findings + [_parse_finding(["OPTION_AS_TREE"], raw)]
     if source and root and not findings:
-        # A whole tree or a pattern: ask which files differ from the source.
+        # A whole tree or a pattern: ask which files differ from what is checked out.
+        # Comparing two trees touches no index and runs no hook, filter or driver.
         code, out, _ = gitstate.run_git(
-            ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", source, "--"]
+            ["diff-tree", "-r", "--no-renames", "--name-only", "-z", "HEAD", source, "--"]
             + [target.spec for target in targets],
             cwd=directory,
             timeout=ctx.timeout,
-            env=gitstate.build_env(),
+            env={**gitstate.build_env(), "GIT_NO_LAZY_FETCH": "1"},
             git_executable=ctx.git_executable,
         )
-        for name in out.split("\0") if code == 0 else ():
+        if len(out) >= gitstate.MAX_OUTPUT_CHARS:
+            findings.append(_parse_finding(["TOO_MANY_FILES"], raw))
+        for step, name in enumerate(out.split("\0") if code == 0 else ()):
+            shellscope.check_deadline(step)
+            # By name first: resolving thousands of paths would cost seconds.
+            if not name or not _is_guarded_name(name, ctx.policy):
+                continue
             found = _path_finding(os.path.join(root, name), name, raw, ctx=ctx, root=root)
-            if name and found is not None:
+            if found is not None:
                 findings.append(found)
+                break
     return findings
+
+
+def _is_guarded_name(name: str, policy: policy_module.Policy) -> bool:
+    views = [(name, name)]
+    return (
+        _views_match_secret(views, policy.secret_paths)
+        or _views_match(views, policy.ci_paths)
+        or _views_match(views, policy.protected_paths)
+    )
 
 
 def _guarded_below(

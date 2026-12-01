@@ -1315,6 +1315,63 @@ def _pathspec(spec: str) -> WrittenPath:
     return WrittenPath(spec, spec)
 
 
+# Options of the creating commands whose value is the next word.
+_VALUE_OPTIONS: dict[str, frozenset[str]] = {
+    "clone": frozenset(
+        "-b --branch -o --origin -u --upload-pack -c --config -j --jobs --depth --reference"
+        " --reference-if-able --template --separate-git-dir --filter --shallow-since"
+        " --shallow-exclude --server-option --bundle-uri --ref-format".split()
+    ),
+    "init": frozenset(
+        "-b --initial-branch --template --object-format --ref-format --separate-git-dir".split()
+    ),
+    "worktree": frozenset("-b -B --reason".split()),
+    "submodule": frozenset("-b --branch --name --reference --depth".split()),
+}
+
+
+def _created_paths(subcommand: str, tokens: list[str]) -> list[WrittenPath]:
+    """Where ``init``, ``clone``, ``worktree add`` and ``submodule add`` write."""
+    words: list[str] = []
+    created: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        name, _, value = token.partition("=")
+        if token == "--":
+            words += tokens[index + 1 :]
+            break
+        if token in _VALUE_OPTIONS[subcommand]:
+            index += 1
+            value = tokens[index] if index < len(tokens) else ""
+        elif not token.startswith("-"):
+            words.append(token)
+        if name == "--separate-git-dir" and value:
+            created.append(value)
+        index += 1
+    if subcommand in ("worktree", "submodule"):
+        action = words[0] if words else ""
+        words = words[1:]
+        if action not in ("add", "move"):
+            return []
+        # worktree add PATH [commit], worktree move OLD NEW, submodule add URL PATH
+        at = 0 if subcommand == "worktree" and action == "add" else 1
+    else:
+        at = 1 if subcommand == "clone" else 0
+    created += words[at : at + 1]
+    return [WrittenPath(path, path) for path in created if path]
+
+
+def _restore_source(token: str) -> str | None:
+    """The value of ``-sTREE``, ``-WsTREE`` or ``--sour=TREE``; "" when it follows."""
+    name, separator, value = token.partition("=")
+    if len(name) >= 4 and "--source".startswith(name):
+        return value if separator else ""
+    if token.startswith("-") and not token.startswith("--") and "s" in token:
+        return token.partition("s")[2]
+    return None
+
+
 def written_paths(invocation: GitInvocation) -> tuple[str, list[WrittenPath]]:
     """``(tree, paths)`` a command writes from a tree, or paths it creates.
 
@@ -1325,43 +1382,38 @@ def written_paths(invocation: GitInvocation) -> tuple[str, list[WrittenPath]]:
     if len(tokens) < 2:
         return "", []
     subcommand, rest = tokens[0], tokens[1:]
-    before, after = rest, None
+    if subcommand in _VALUE_OPTIONS:
+        return "", _created_paths(subcommand, rest)
+    if subcommand not in ("checkout", "reset", "restore"):
+        return "", []
+    before, paths = rest, []
     if "--" in rest:
         at = rest.index("--")
-        before, after = rest[:at], rest[at + 1 :]
-    plain = [token for token in before if not token.startswith("-")]
-    if subcommand in ("checkout", "reset"):
-        if any(token in ("-b", "-B", "--orphan") for token in before):
-            return "", []
-        source = plain[0] if plain else ""
-        paths = plain[1:] + (after or [])
-        from_tree = bool(source) and source not in ("HEAD", "@")
-        return (source, [_pathspec(path) for path in paths]) if from_tree else ("", [])
-    if subcommand == "restore":
-        source = ""
-        paths = []
-        index = 0
-        while index < len(before):
-            token = before[index]
-            if token in ("-s", "--source") and index + 1 < len(before):
-                source = before[index + 1]
+        before, paths = rest[:at], rest[at + 1 :]
+    if any(token in ("-b", "-B", "--orphan") for token in before):
+        return "", []
+    source = ""
+    plain: list[str] = []
+    index = 0
+    while index < len(before):
+        token = before[index]
+        value = _restore_source(token) if subcommand == "restore" else None
+        if value is not None:
+            if not value:
                 index += 1
-            elif token.startswith("--source="):
-                source = token.partition("=")[2]
-            elif token.startswith("-s") and not token.startswith("--"):
-                source = token[2:].lstrip("=")
-            elif not token.startswith("-"):
-                paths.append(token)
-            index += 1
-        paths += after or []
-        from_tree = bool(source) and source not in ("HEAD", "@")
-        return (source, [_pathspec(path) for path in paths]) if from_tree else ("", [])
-    if subcommand in ("init", "clone") or (
-        subcommand in ("worktree", "submodule") and plain[:1] in (["add"], ["move"])
-    ):
-        values = [token.partition("=")[2] for token in before if token.startswith("--") and "=" in token]
-        return "", [WrittenPath(path, path) for path in plain + (after or []) + values if path]
-    return "", []
+                value = before[index] if index < len(before) else ""
+            source = value
+        elif not token.startswith("-"):
+            plain.append(token)
+        index += 1
+    if subcommand != "restore":
+        source, plain = (plain[0], plain[1:]) if plain else ("", [])
+    if source in ("", "HEAD", "@"):
+        return "", []
+    targets = [_pathspec(path) for path in plain + paths]
+    if any(token.startswith("--pathspec-f") for token in before):
+        targets.append(WrittenPath("", ":/", True))
+    return source, targets
 
 
 def classify(invocation: GitInvocation) -> GitOp:
