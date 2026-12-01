@@ -360,11 +360,19 @@ def _state_for_path(ctx: EngineContext, path: str) -> gitstate.RepoState:
         if parent == candidate:
             break
         candidate = parent
-    while candidate and os.path.basename(candidate).lower() == ".git":
-        parent = os.path.dirname(candidate)
-        if parent == candidate:
+    # Existing children such as .git/hooks are also inside Git's metadata
+    # directory. Probing there fails to resolve the worktree, so anchored
+    # protected-path patterns would otherwise be matched against an absolute
+    # path and a metadata write could be classified as an ordinary write.
+    ancestor = candidate
+    while ancestor:
+        parent = os.path.dirname(ancestor)
+        if os.path.basename(ancestor).lower() == ".git":
+            candidate = parent
             break
-        candidate = parent
+        if parent == ancestor:
+            break
+        ancestor = parent
     return _state_for(ctx, candidate or ctx.cwd)
 
 

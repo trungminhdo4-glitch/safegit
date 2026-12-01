@@ -202,6 +202,11 @@ def cmd_check(args: argparse.Namespace) -> int:
         return _fail("SafeGit policy error: %s" % exc, EXIT_INTERNAL_ERROR)
 
     ctx = _make_context(args, cwd=cwd, policy=policy)
+    simulation = bool(getattr(args, "simulate", False))
+    if simulation:
+        # Policy inspection must not consume a single-use owner approval.
+        # This reports the unapproved policy verdict; it never authorizes execution.
+        ctx.check_approvals = False
     started = time.perf_counter()
 
     if args.command_text:
@@ -225,21 +230,27 @@ def cmd_check(args: argparse.Namespace) -> int:
         decision=decision.to_dict(),
         tool_name=tool_name,
         action_text=action_text,
-        execution_context="cli",
+        execution_context="cli:simulation" if simulation else "cli",
         include_command=policy.audit.include_command,
-        extra={"duration_ms": round(elapsed_ms, 3)},
+        extra={"duration_ms": round(elapsed_ms, 3), **({"simulation": True} if simulation else {})},
     )
-    _audit(receipt, policy, cwd=cwd, repo_root=_repo_root_of(decision))
+    if not simulation:
+        _audit(receipt, policy, cwd=cwd, repo_root=_repo_root_of(decision))
 
     if args.json:
         payload = decision.to_dict()
         payload["receipt"] = receipt
         payload["duration_ms"] = round(elapsed_ms, 3)
+        if simulation:
+            payload["simulation"] = True
+            payload["authorization"] = "NOT_GRANTED"
         _print_json(payload)
     else:
         for line in _render_decision_lines(decision):
             sys.stdout.write(line + "\n")
         sys.stdout.write("  duration: %.2f ms\n" % elapsed_ms)
+        if simulation:
+            sys.stdout.write("  simulation: approvals ignored; audit not written; no execution authorized\n")
     return VERDICT_EXIT_CODES.get(decision.verdict, EXIT_INTERNAL_ERROR)
 
 
@@ -1189,6 +1200,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--args-json", help="raw tool arguments as JSON")
     p_check.add_argument("--cwd", help="working directory of the action")
     p_check.add_argument("--json", action="store_true")
+    p_check.add_argument(
+        "--simulate",
+        action="store_true",
+        help="inspect policy without consuming approvals or writing the audit log; never authorizes execution",
+    )
     p_check.add_argument(
         "--non-interactive",
         action="store_true",
