@@ -193,10 +193,10 @@ class PushTargetTests(SimRegressionBase):
     def setUp(self) -> None:
         super().setUp()
         bare = os.path.join(self.base, "remote.git")
-        os.makedirs(bare)
-        git(bare, "init", "-q", "--bare", "-b", "main")
         git(self.repo, "remote", "add", "origin", bare)
-        git(self.repo, "push", "-q", "-u", "origin", "main")
+        # Model the tracking state after a successful push without Git transport.
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.repo, "branch", "--set-upstream-to=origin/main", "main")
         git(self.repo, "switch", "-q", "-c", "feature")
 
     def test_push_targets_lists_every_destination(self) -> None:
