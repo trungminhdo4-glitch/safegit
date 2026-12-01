@@ -145,6 +145,20 @@ def native_path(path: str) -> str:
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "?", ".", "wsl$", "wsl.localhost"})
 
 
+# The host the tool call itself runs on, when its directory is a network share.
+_OWN_HOST: contextvars.ContextVar[str] = contextvars.ContextVar("safegit_own_host", default="")
+
+
+@contextlib.contextmanager
+def own_host(cwd: str) -> Iterator[None]:
+    """The host of ``cwd`` is in use anyway; its paths are judged like local ones."""
+    token = _OWN_HOST.set(_unc_host(cwd))
+    try:
+        yield
+    finally:
+        _OWN_HOST.reset(token)
+
+
 def is_remote_path(path: str) -> bool:
     """True for a UNC path on another host.
 
@@ -152,17 +166,24 @@ def is_remote_path(path: str) -> bool:
     offer the user's credentials, so a guard must never do it for a path that
     only appears in the text it is judging.
     """
+    host = _unc_host(path)
+    return bool(host) and host not in _LOCAL_HOSTS and host not in (
+        os.environ.get("COMPUTERNAME", "").lower(),
+        _OWN_HOST.get(),
+    )
+
+
+def _unc_host(path: str) -> str:
     if os.name != "nt":
-        return False
+        return ""
     normalised = path.replace("/", "\\")
     if not normalised.startswith("\\\\"):
-        return False
+        return ""
     rest = normalised[2:]
     host, _, tail = rest.partition("\\")
     if host in ("?", ".") and tail.upper().startswith("UNC\\"):
         host = tail[4:].partition("\\")[0]
-    host = host.lower()
-    return host not in _LOCAL_HOSTS and host != os.environ.get("COMPUTERNAME", "").lower()
+    return host.lower()
 
 
 def resolve_directories(steps: Iterable[Step], cwd: str) -> tuple[list[str], bool]:

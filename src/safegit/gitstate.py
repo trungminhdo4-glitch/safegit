@@ -312,6 +312,7 @@ def _probe_uncached(
     if not os.path.isdir(directory):
         return RepoState(available=False, reason="CWD_NOT_A_DIRECTORY")
     # A question git did not answer must not read as "no branch", "no HEAD".
+    # The stash, worktree and ahead/behind answers have an "unavailable" of their own.
     unanswered: list[int] = []
 
     def ask(args: list[str], **kwargs: Any) -> tuple[int, str, str]:
@@ -395,7 +396,7 @@ def _probe_uncached(
         if status_err:
             limitations.append("STATUS_STDERR_PRESENT")
 
-    stash_code, stash_out, _ = ask(
+    stash_code, stash_out, _ = run_git(
         ["stash", "list", "--format=%gd"],
         cwd=root,
         timeout=timeout,
@@ -412,7 +413,7 @@ def _probe_uncached(
         limitations.append("STASH_STATE_UNAVAILABLE")
 
     worktrees: list[str] = []
-    wt_code, wt_out, _ = ask(
+    wt_code, wt_out, _ = run_git(
         ["worktree", "list", "--porcelain"],
         cwd=root,
         timeout=timeout,
@@ -514,7 +515,7 @@ def resolve_path_or_ref(
         if code == 0:
             return "ref"
         if code < 0:
-            return "unknown"
+            return _path_or_unknown(state, target)
     code, _, _ = run_git(
         ["ls-files", "--error-unmatch", "--", target],
         cwd=state.root,
@@ -526,11 +527,16 @@ def resolve_path_or_ref(
     if code == 0:
         return "path"
     if code < 0:
-        return "unknown"
+        return _path_or_unknown(state, target)
     candidate = os.path.join(state.root, target)
     if os.path.exists(candidate):
         return "path"
     return "missing"
+
+
+def _path_or_unknown(state: RepoState, target: str) -> str:
+    """git did not answer: an existing file is the reading that can lose work."""
+    return "path" if os.path.exists(os.path.join(state.root, target)) else "unknown"
 
 
 def unmerged_commit_count(

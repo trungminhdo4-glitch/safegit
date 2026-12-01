@@ -16,12 +16,16 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   decision share one budget.
 * `safegit install claude` writes `"onFailure": "block"`.
 * What is understood of directories, variables and here-documents only adds
-  findings; no command is judged more mildly than before.
+  findings; it never removes one.
+* Repo-relative path rules stay on when git does not answer in time; the root is
+  then the nearest directory with a `.git` entry.
 * UNC paths that only appear in a command are no longer resolved.
 
 ### Changed
 
-* Classifying one command is bounded to 2.5 s (`COMMAND_TOO_COMPLEX` escalates).
+* Classifying one command is bounded to 2.5 s; `COMMAND_TOO_COMPLEX` is denied.
+* When git does not answer in time, state rules escalate (`REQUIRE_OWNER`) where a
+  complete answer may have meant `DENY`.
 
 ### Added
 

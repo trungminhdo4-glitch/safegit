@@ -299,6 +299,11 @@ def _pattern_literals(pattern: str) -> tuple[str, ...]:
 
 
 def _match_glob(relative: str, absolute: str, pattern: str) -> bool:
+    shellscope.check_deadline(0)
+    return _glob_matches(relative, absolute, pattern)
+
+
+def _glob_matches(relative: str, absolute: str, pattern: str) -> bool:
     """Match a repo-relative or absolute path against a glob pattern.
 
     ``**`` matches zero or more path segments (so ``**/.env`` matches both
@@ -388,7 +393,9 @@ def _path_views(
     """
     views = [(relative, absolute)]
     if shellscope.is_remote_path(absolute):
-        return views
+        # Never resolved, so any of its directories may be a repository root.
+        parts = [part for part in re.split(r"[\\/]+", absolute) if part]
+        return views + [("/".join(parts[at:]), absolute) for at in range(1, len(parts))]
     try:
         resolved = os.path.realpath(absolute)
     except (OSError, ValueError):
@@ -447,6 +454,24 @@ def _state_for(ctx: EngineContext, directory: str) -> gitstate.RepoState:
         git_executable=ctx.git_executable,
         cache=ctx.state_cache,
     )
+
+
+def _guard_root(state: gitstate.RepoState, directory: str) -> str:
+    """The repository root that repo-relative path rules need.
+
+    A git that timed out must not switch those rules off, so without its answer
+    the root is the nearest directory that holds a ``.git`` entry.
+    """
+    if state.root or shellscope.is_remote_path(directory):
+        return state.root
+    current = os.path.abspath(directory)
+    while True:
+        if os.path.lexists(os.path.join(current, ".git")):
+            return current
+        parent = os.path.dirname(current)
+        if parent == current:
+            return ""
+        current = parent
 
 
 def _state_for_path(ctx: EngineContext, path: str) -> gitstate.RepoState:
@@ -1090,7 +1115,7 @@ def _path_finding(
     """The guarded-path finding for one possible write target, if any."""
     policy = ctx.policy
     state = _state_for(ctx, ctx.cwd)
-    reporoot = state.root if state.available else ""
+    reporoot = _guard_root(state, ctx.cwd)
     relative, inside = _relative_to(absolute, reporoot)
     views = _path_views(absolute, relative, reporoot)
     if _views_match_secret(views, policy.secret_paths):
@@ -1134,7 +1159,7 @@ def _evaluate_file_action(
         else os.path.join(_action_dir(ctx, action.cwd), action.path)
     )
     state = _state_for_path(ctx, absolute)
-    reporoot = state.root if state.available else ""
+    reporoot = _guard_root(state, absolute)
     relative, inside = _relative_to(absolute, reporoot)
     findings: list[Finding] = []
     limitations: list[str] = []
@@ -2029,7 +2054,7 @@ def evaluate(
     non_interactive: bool = False,
 ) -> Decision:
     """Decide on one tool call."""
-    with gitstate.decision_budget():
+    with gitstate.decision_budget(), shellscope.own_host(ctx.cwd):
         return _evaluate(tool_name, tool_args, ctx=ctx, non_interactive=non_interactive)
 
 
@@ -2056,7 +2081,7 @@ def _command_findings(
     reporoot = ""
     if gitop.resolve_invocations(parsed) or _command_path_tokens(parsed):
         state = _state_for(ctx, base)
-        reporoot = state.root if state.available else ""
+        reporoot = _guard_root(state, base)
     path_findings, warnings = _conservative_path_findings(
         parsed, command, ctx=ctx, reporoot=reporoot
     )
@@ -2071,7 +2096,7 @@ def _command_findings(
             findings.append(_dynamic_finding(invocation))
         found, extra = _invocation_findings(
             invocation,
-            _hinted_directory(invocation, base),
+            _hinted_directory(invocation, base, native=False),
             ctx=ctx,
             effects_by_repo=effects_by_repo,
             command_text=command,
@@ -2079,7 +2104,10 @@ def _command_findings(
         )
         findings.extend(found)
         limitations.extend(extra)
-    added, extra = _added_findings(command, dialect, parsed, base=base, ctx=ctx, evidence=evidence)
+    try:
+        added, extra = _added_findings(command, dialect, parsed, base=base, ctx=ctx)
+    except (shellscope.ClassificationTimeout, RecursionError):
+        added, extra = [_parse_finding(["COMMAND_TOO_COMPLEX"], command)], []
     findings.extend(added)
     limitations.extend(extra)
     return findings, limitations
@@ -2097,10 +2125,14 @@ def _identity(invocation: gitop.GitInvocation) -> tuple[Any, ...]:
     )
 
 
-def _hinted_directory(invocation: gitop.GitInvocation, base: str) -> str:
+def _hinted_directory(
+    invocation: gitop.GitInvocation, base: str, *, native: bool
+) -> str:
     if not invocation.cwd_hint:
         return base
-    hint = shellscope.native_path(invocation.cwd_hint)
+    hint = invocation.cwd_hint
+    if native:
+        hint = shellscope.native_path(hint)
     return hint if os.path.isabs(hint) else os.path.join(base, hint)
 
 
@@ -2135,7 +2167,6 @@ def _added_findings(
     *,
     base: str,
     ctx: EngineContext,
-    evidence: dict[str, Any],
 ) -> tuple[list[Finding], list[str]]:
     """Findings from the scoped reading of a text.
 
@@ -2189,11 +2220,11 @@ def _added_findings(
         for directory in everywhere:
             found, _ = _invocation_findings(
                 invocation,
-                _hinted_directory(invocation, directory),
+                _hinted_directory(invocation, directory, native=True),
                 ctx=ctx,
                 effects_by_repo=effects,
                 command_text=command,
-                evidence=evidence,
+                evidence={},  # approvals stay bound to the conservative reading
             )
             findings.extend(finding for finding in found if finding.verdict != ALLOW)
         if unknown and not (
@@ -2232,6 +2263,7 @@ def _evaluate(
 
     effects_by_repo: dict[str, sequence.Effects] = {}
     ctx.scan_deadline = 0.0
+    last_base = ""
     for action in call.actions:
         if isinstance(action, adapters.FileAction):
             findings, extra = _evaluate_file_action(action, ctx=ctx)
@@ -2239,18 +2271,22 @@ def _evaluate(
             limitations.extend(extra)
             continue
 
+        last_base = _action_dir(ctx, action.cwd)
+        evidence.pop("repo", None)
         try:
             with shellscope.classification_deadline():
                 findings, extra = _command_findings(
                     action.command,
                     adapters.shell_dialect(action.tool_name),
-                    base=_action_dir(ctx, action.cwd),
+                    base=last_base,
                     ctx=ctx,
                     effects_by_repo=effects_by_repo,
                     evidence=evidence,
                 )
         except (shellscope.ClassificationTimeout, RecursionError):
-            findings, extra = [_parse_finding(["COMMAND_TOO_COMPLEX"], action.command)], []
+            # What it would have been denied for is not known either.
+            finding = _parse_finding(["COMMAND_TOO_COMPLEX"], action.command)
+            findings, extra = [dataclasses.replace(finding, verdict=DENY)], []
         all_findings.extend(findings)
         limitations.extend(extra)
 
@@ -2303,6 +2339,9 @@ def _evaluate(
         )
 
     verdict = most_restrictive(*[finding.verdict for finding in all_findings])
+    if last_base and "repo" not in evidence:
+        # Approvals and receipts are bound to the repository the command runs in.
+        evidence["repo"] = _state_for(ctx, last_base).to_dict()
 
     approved_rule = ""
     approval_id = ""

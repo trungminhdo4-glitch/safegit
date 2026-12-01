@@ -380,6 +380,66 @@ class ReadersStayFree(RepoCase):
                 self.assertNotEqual(self.verdict(command), ALLOW)
 
 
+class FourthReviewFindings(RepoCase):
+    """The fourth review: the limits themselves must not switch a rule off."""
+
+    def slow(self, word: str) -> Any:
+        real = proc.run_bounded
+
+        def call(command: list[str], **kwargs: Any) -> Any:
+            if word in command:
+                raise subprocess.TimeoutExpired(command, 1)
+            return real(command, **kwargs)
+
+        return mock.patch.object(proc, "run_bounded", call)
+
+    def write_verdict(self, name: str) -> str:
+        ctx = engine.EngineContext(
+            cwd=self.clean,
+            policy=policy.from_dict(policy.default_policy_dict()),
+            check_approvals=False,
+        )
+        path = os.path.join(self.clean, *name.split("/"))
+        return engine.evaluate("Write", {"file_path": path, "content": "x"}, ctx=ctx).verdict
+
+    def test_a_slow_git_does_not_unguard_files(self) -> None:
+        for word in ("rev-parse", "status", "stash", "worktree", "symbolic-ref"):
+            with self.subTest(word=word), self.slow(word):
+                self.assertEqual(self.write_verdict(".claude/settings.json"), DENY)
+                self.assertEqual(self.write_verdict(".git/hooks/pre-commit"), DENY)
+                self.assertEqual(self.write_verdict(".github/workflows/q.yml"), REQUIRE_OWNER)
+                self.assertEqual(self.verdict("echo x > .claude/settings.json"), DENY)
+
+    def test_a_remote_share_is_matched_by_name(self) -> None:
+        if os.name != "nt":
+            self.skipTest("UNC paths")
+        ctx = engine.EngineContext(
+            cwd=self.clean,
+            policy=policy.from_dict(policy.default_policy_dict()),
+            check_approvals=False,
+        )
+        path = "\\\\fileserver.example\\work\\repo\\.claude\\settings.json"
+        decision = engine.evaluate("Write", {"file_path": path, "content": "x"}, ctx=ctx)
+        self.assertEqual(decision.verdict, DENY)
+        with shellscope.own_host(path):
+            self.assertFalse(shellscope.is_remote_path(path))
+        self.assertTrue(shellscope.is_remote_path(path))
+
+    def test_decisions_name_the_repository_they_are_bound_to(self) -> None:
+        for command in ("echo x > .circleci/config.yml", "cd ../dirty && echo x > .circleci/c.yml"):
+            roots = {
+                decide(os.path.join(self.top, cwd), command).evidence["repo"]["root"]
+                for cwd in ("clean", "onmain")
+            }
+            self.assertEqual(len(roots), 2, command)
+
+    def test_too_complex_is_denied(self) -> None:
+        for tail in ("(" * 8000, 'python -c "' + "'a/b' " * 20000 + '"'):
+            started = time.monotonic()
+            self.assertEqual(self.verdict("git reset --hard\n" + tail, cwd="dirty"), DENY)
+            self.assertLess(time.monotonic() - started, 10)
+
+
 class BoundedProbeTests(RepoCase):
     def hang(self) -> None:
         self.write("slow.py", "import sys, time\ntime.sleep(30)\nsys.stdout.write(sys.stdin.read())\n")
