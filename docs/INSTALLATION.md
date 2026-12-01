@@ -27,8 +27,12 @@ Without installing (source checkout):
 
 ```bash
 cd safegit
-python -m safegit doctor          # works with PYTHONPATH or an editable install
+PYTHONPATH=src python -m safegit doctor
 ```
+
+In PowerShell, set `$env:PYTHONPATH = (Resolve-Path src).Path` in a dedicated
+terminal before running the command. Use a fresh terminal to check an installed
+hook, so the checkout cannot change which package the interpreter imports.
 
 Verify:
 
@@ -41,6 +45,22 @@ safegit selftest
 `doctor` reports the Python version, the git executable, the resolved policy
 (including whether it is the built-in default), the approval store path, the
 detected hook wiring, and the built-in rule self-test.
+
+When testing an existing hook, check the interpreter in its configured command.
+Run the following with that executable from the repository where the hook runs
+(use `-P` when the configured command uses it):
+
+```bash
+"/path/to/python" -P -c 'import sys, safegit; print(sys.executable); print(safegit.__file__)'
+"/path/to/python" -P -m safegit version
+"/path/to/python" -P -m safegit doctor
+```
+
+The import path identifies the package that interpreter actually loads. A CLI
+on `PATH` or a successful source checkout test can use a different installation.
+If the import fails, check the environment selected for the hook before changing
+policy. After the interpreter and policy are confirmed, use the hook smoke test
+below to check its behavior.
 
 ## Create a policy
 
@@ -170,11 +190,18 @@ Requirements and limits:
 
 ## Uninstall
 
+In the settings where SafeGit was installed, remove its Claude `PreToolUse`
+entry, its OpenCode plugin file, or its marked `pre-commit` block as applicable.
+Preserve all other hooks. Then use the same package manager and Python
+environment you installed with.
+
 ```bash
-safegit install claude --dir . --write      # remove the hook entry manually
+pipx uninstall safegit
+# or, for a pip installation in the current Python environment:
 python -m pip uninstall safegit
-rm -rf .safegit                             # local policy and audit log (optional)
 ```
+
+Keep the local policy and audit log if you need them for rollback or review.
 
 There are no services, scheduled tasks, registry entries or global hooks.
 SafeGit never installs anything outside the paths you see in
