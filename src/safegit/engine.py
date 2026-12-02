@@ -1164,7 +1164,10 @@ def _git_write_findings(
         if len(out) >= gitstate.MAX_OUTPUT_CHARS:
             findings.append(_parse_finding(["TOO_MANY_FILES"], raw))
         if code != 0 and any(
-            target.path in ("", ".") or set(target.path) & set("*?[") for target in targets
+            target.path == ""
+            or os.path.normpath(target.path.replace("\\", "/")) in (".", "..")
+            or set(target.path) & set("*?[")
+            for target in targets
         ):
             # Not compared, and the pattern may cover guarded files.
             findings.append(_parse_finding(["TREE_NOT_COMPARED"], raw))
