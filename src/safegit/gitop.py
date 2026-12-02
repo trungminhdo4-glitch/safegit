@@ -558,6 +558,9 @@ class GitInvocation:
     # Arguments only known at run time ($VAR, $(...), @splat), message
     # values excepted: the classification cannot rely on them.
     dynamic_args: tuple[str, ...] = ()
+    cwd_is_dynamic: bool = False
+    # Directory changes before the command (shellscope.Step).
+    steps: tuple[tuple[str, str], ...] = ()
 
     @property
     def argv(self) -> tuple[str, ...]:
@@ -685,6 +688,11 @@ def resolve_invocations(parsed: shellparse.ParseResult) -> list[GitInvocation]:
                 raw=command.raw,
                 nested_depth=command.nested_depth,
                 dynamic_args=_dynamic_args(command.argv, dynamic, rest),
+                cwd_is_dynamic=extra["cwd"] is not None
+                and any(
+                    flag and arg == extra["cwd"] for arg, flag in zip(command.argv, dynamic)
+                ),
+                steps=command.steps,
             )
         )
     return invocations
@@ -1287,6 +1295,125 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             add(RULE_OTHER, detail="unrecognised git subcommand")
 
     return ops
+
+
+@dataclasses.dataclass(frozen=True)
+class WrittenPath:
+    path: str
+    # The pathspec as written, for git itself.
+    spec: str
+    from_top: bool = False
+
+
+def _pathspec(spec: str) -> WrittenPath:
+    """``:/x`` and ``:(top)x`` start at the repository root."""
+    if spec.startswith(":("):
+        magic, _, path = spec[2:].partition(")")
+        return WrittenPath(path, spec, "top" in magic.split(","))
+    if spec.startswith(":/"):
+        return WrittenPath(spec[2:], spec, True)
+    return WrittenPath(spec, spec)
+
+
+# Options of the creating commands whose value is the next word.
+_VALUE_OPTIONS: dict[str, frozenset[str]] = {
+    "clone": frozenset(
+        "-b --branch -o --origin -u --upload-pack -c --config -j --jobs --depth --reference"
+        " --reference-if-able --template --separate-git-dir --filter --shallow-since"
+        " --shallow-exclude --server-option --bundle-uri --ref-format".split()
+    ),
+    "init": frozenset(
+        "-b --initial-branch --template --object-format --ref-format --separate-git-dir".split()
+    ),
+    "worktree": frozenset("-b -B --reason".split()),
+    "submodule": frozenset("-b --branch --name --reference --depth".split()),
+}
+
+
+def _created_paths(subcommand: str, tokens: list[str]) -> list[WrittenPath]:
+    """Where ``init``, ``clone``, ``worktree add`` and ``submodule add`` write."""
+    words: list[str] = []
+    created: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        name, _, value = token.partition("=")
+        if token == "--":
+            words += tokens[index + 1 :]
+            break
+        if token in _VALUE_OPTIONS[subcommand]:
+            index += 1
+            value = tokens[index] if index < len(tokens) else ""
+        elif not token.startswith("-"):
+            words.append(token)
+        if name == "--separate-git-dir" and value:
+            created.append(value)
+        index += 1
+    if subcommand in ("worktree", "submodule"):
+        action = words[0] if words else ""
+        words = words[1:]
+        if action not in ("add", "move"):
+            return []
+        # worktree add PATH [commit], worktree move OLD NEW, submodule add URL PATH
+        at = 0 if subcommand == "worktree" and action == "add" else 1
+    else:
+        at = 1 if subcommand == "clone" else 0
+    created += words[at : at + 1]
+    return [WrittenPath(path, path) for path in created if path]
+
+
+def _restore_source(token: str) -> str | None:
+    """The value of ``-sTREE``, ``-WsTREE`` or ``--sour=TREE``; "" when it follows."""
+    name, separator, value = token.partition("=")
+    if len(name) >= 4 and "--source".startswith(name):
+        return value if separator else ""
+    if token.startswith("-") and not token.startswith("--") and "s" in token:
+        return token.partition("s")[2]
+    return None
+
+
+def written_paths(invocation: GitInvocation) -> tuple[str, list[WrittenPath]]:
+    """``(tree, paths)`` a command writes from a tree, or paths it creates.
+
+    Restoring from the index or HEAD is left out: that is what is committed or
+    staged already.
+    """
+    tokens = list(invocation.tokens)
+    if len(tokens) < 2:
+        return "", []
+    subcommand, rest = tokens[0], tokens[1:]
+    if subcommand in _VALUE_OPTIONS:
+        return "", _created_paths(subcommand, rest)
+    if subcommand not in ("checkout", "reset", "restore"):
+        return "", []
+    before, paths = rest, []
+    if "--" in rest:
+        at = rest.index("--")
+        before, paths = rest[:at], rest[at + 1 :]
+    if any(token in ("-b", "-B", "--orphan") for token in before):
+        return "", []
+    source = ""
+    plain: list[str] = []
+    index = 0
+    while index < len(before):
+        token = before[index]
+        value = _restore_source(token) if subcommand == "restore" else None
+        if value is not None:
+            if not value:
+                index += 1
+                value = before[index] if index < len(before) else ""
+            source = value
+        elif not token.startswith("-"):
+            plain.append(token)
+        index += 1
+    if subcommand != "restore":
+        source, plain = (plain[0], plain[1:]) if plain else ("", [])
+    if source in ("", "HEAD", "@"):
+        return "", []
+    targets = [_pathspec(path) for path in plain + paths]
+    if any(token.startswith("--pathspec-f") for token in before):
+        targets.append(WrittenPath("", ":/", True))
+    return source, targets
 
 
 def classify(invocation: GitInvocation) -> GitOp:

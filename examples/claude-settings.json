@@ -21,7 +21,8 @@
           {
             "type": "command",
             "command": "\"/absolute/path/to/python\" -P -m safegit hook claude --policy .safegit/safegit.policy.json --approval-store /home/you/.safegit/approvals.json",
-            "timeout": 15
+            "timeout": 15,
+            "onFailure": "block"
           }
         ]
       }

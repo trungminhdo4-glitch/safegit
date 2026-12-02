@@ -14,11 +14,17 @@ never hang a tool call.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import os
 import pathlib
 import subprocess
 import time
+from collections.abc import Iterator
+from typing import Any
+
+from . import proc, shellscope
 
 DEFAULT_TIMEOUT_SECONDS = 5.0
 DEFAULT_BUDGET_SECONDS = 6.0
@@ -137,6 +143,8 @@ class ProbeBudget:
 
     def __init__(self, seconds: float = DEFAULT_BUDGET_SECONDS) -> None:
         self.seconds = max(seconds, MIN_TIMEOUT_SECONDS)
+        # Set once git left a question of this decision open.
+        self.unanswered = False
         self._start = time.monotonic()
 
     @property
@@ -155,6 +163,43 @@ class ProbeBudget:
         return max(min(timeout, self.remaining), MIN_TIMEOUT_SECONDS)
 
 
+# One budget for everything a single decision asks git; see decision_budget().
+_DECISION_BUDGET: contextvars.ContextVar[ProbeBudget | None] = contextvars.ContextVar(
+    "safegit_decision_budget", default=None
+)
+
+
+@contextlib.contextmanager
+def decision_budget(seconds: float = DEFAULT_BUDGET_SECONDS) -> Iterator[ProbeBudget]:
+    """Bound all git calls of one decision together.
+
+    A command that names several repositories would otherwise get one full
+    probe budget per repository and exceed the host's hook timeout.
+    """
+    current = _DECISION_BUDGET.get()
+    if current is not None:
+        yield current
+        return
+    budget = ProbeBudget(seconds)
+    token = _DECISION_BUDGET.set(budget)
+    try:
+        yield budget
+    finally:
+        _DECISION_BUDGET.reset(token)
+
+
+def decision_is_incomplete() -> bool:
+    """True when git did not answer something the current decision asked."""
+    budget = _DECISION_BUDGET.get()
+    return budget is not None and budget.unanswered
+
+
+def _unanswered() -> None:
+    budget = _DECISION_BUDGET.get()
+    if budget is not None:
+        budget.unanswered = True
+
+
 def run_git(
     args: list[str],
     *,
@@ -164,10 +209,12 @@ def run_git(
     git_executable: str,
     budget: ProbeBudget | None = None,
 ) -> tuple[int, str, str]:
-    if budget is not None:
-        if budget.exhausted:
-            return (-4, "", STATE_REASON_BUDGET)
-        timeout = budget.clamp(timeout)
+    for limit in (budget, _DECISION_BUDGET.get()):
+        if limit is not None:
+            if limit.exhausted:
+                _unanswered()
+                return (-4, "", STATE_REASON_BUDGET)
+            timeout = limit.clamp(timeout)
     command = [
         git_executable,
         "-c",
@@ -177,32 +224,20 @@ def run_git(
         "-c",
         "color.ui=false",
     ] + args
+    started = time.monotonic()
     try:
-        completed = subprocess.run(
-            command,
-            cwd=cwd,
-            env=env,
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        code, stdout, stderr = proc.run_bounded(command, cwd=cwd, env=env, timeout=timeout)
     except FileNotFoundError:
         return (-2, "", "git executable not found")
     except subprocess.TimeoutExpired:
+        _unanswered()
         return (-1, "", "timeout")
     except OSError as exc:
+        _unanswered()
         return (-3, "", str(exc)[:MAX_STDERR_CHARS])
-    stdout = completed.stdout or ""
-    if len(stdout) > MAX_OUTPUT_CHARS:
-        stdout = stdout[:MAX_OUTPUT_CHARS]
-    return (
-        completed.returncode,
-        stdout,
-        (completed.stderr or "")[:MAX_STDERR_CHARS],
-    )
+    finally:
+        shellscope.extend_deadline(time.monotonic() - started)
+    return code, stdout[:MAX_OUTPUT_CHARS], stderr[:MAX_STDERR_CHARS]
 
 
 def _strip_nul(lines: str) -> list[str]:
@@ -293,8 +328,17 @@ def _probe_uncached(
     budget = budget or ProbeBudget(timeout + 1.0)
     if not os.path.isdir(directory):
         return RepoState(available=False, reason="CWD_NOT_A_DIRECTORY")
+    # A question git did not answer must not read as "no branch", "no HEAD".
+    # The stash, worktree and ahead/behind answers have an "unavailable" of their own.
+    unanswered: list[int] = []
 
-    code, stdout, stderr = run_git(
+    def ask(args: list[str], **kwargs: Any) -> tuple[int, str, str]:
+        answer = run_git(args, **kwargs)
+        if answer[0] < 0:
+            unanswered.append(answer[0])
+        return answer
+
+    code, stdout, stderr = ask(
         ["rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir"],
         cwd=directory,
         timeout=timeout,
@@ -323,7 +367,7 @@ def _probe_uncached(
 
     limitations: list[str] = []
 
-    head_code, head_out, _ = run_git(
+    head_code, head_out, _ = ask(
         ["rev-parse", "--verify", "--quiet", "HEAD"],
         cwd=root,
         timeout=timeout,
@@ -334,7 +378,7 @@ def _probe_uncached(
     head = head_out.strip() if head_code == 0 else ""
     unborn = head_code != 0
 
-    branch_code, branch_out, _ = run_git(
+    branch_code, branch_out, _ = ask(
         ["symbolic-ref", "--quiet", "--short", "HEAD"],
         cwd=root,
         timeout=timeout,
@@ -346,7 +390,7 @@ def _probe_uncached(
     detached = not branch and not unborn
 
     staged = unstaged = untracked = conflicted = 0
-    status_code, status_out, status_err = run_git(
+    status_code, status_out, status_err = ask(
         ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--no-renames"],
         cwd=root,
         timeout=timeout,
@@ -403,7 +447,7 @@ def _probe_uncached(
 
     upstream = ""
     ahead = behind = -1
-    up_code, up_out, _ = run_git(
+    up_code, up_out, _ = ask(
         ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
         cwd=root,
         timeout=timeout,
@@ -413,7 +457,7 @@ def _probe_uncached(
     )
     if up_code == 0:
         upstream = up_out.strip()
-        count_code, count_out, _ = run_git(
+        count_code, count_out, _ = ask(
             ["rev-list", "--left-right", "--count", "@{upstream}...HEAD"],
             cwd=root,
             timeout=timeout,
@@ -429,6 +473,11 @@ def _probe_uncached(
         else:
             limitations.append("AHEAD_BEHIND_UNAVAILABLE")
 
+    if unanswered:
+        return RepoState(
+            available=False,
+            reason=STATE_REASON_BUDGET if -4 in unanswered else STATE_REASON_TIMEOUT,
+        )
     return RepoState(
         available=True,
         reason=STATE_REASON_OK,
@@ -482,6 +531,8 @@ def resolve_path_or_ref(
         )
         if code == 0:
             return "ref"
+        if code < 0:
+            return _path_or_unknown(state, target)
     code, _, _ = run_git(
         ["ls-files", "--error-unmatch", "--", target],
         cwd=state.root,
@@ -492,10 +543,17 @@ def resolve_path_or_ref(
     )
     if code == 0:
         return "path"
+    if code < 0:
+        return _path_or_unknown(state, target)
     candidate = os.path.join(state.root, target)
     if os.path.exists(candidate):
         return "path"
     return "missing"
+
+
+def _path_or_unknown(state: RepoState, target: str) -> str:
+    """git did not answer: an existing file is the reading that can lose work."""
+    return "path" if os.path.exists(os.path.join(state.root, target)) else "unknown"
 
 
 def unmerged_commit_count(
@@ -566,7 +624,8 @@ def branch_exists(
         git_executable=git_executable,
         budget=budget,
     )
-    return code == 0
+    # Only git's own "no such ref" proves absence; a failed probe does not.
+    return code != 1
 
 
 def find_repo_root(

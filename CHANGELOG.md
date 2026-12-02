@@ -6,8 +6,34 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Security
+
+* A git command after `cd X &&` (also `pushd`, `Set-Location`, sub-shells, blocks,
+  loops, literal variables) was judged in the hook's directory instead of `X`:
+  local changes, staged secrets and protected branches of `X` were not looked at.
+* A hanging clean filter kept the hook running for as long as it slept, past the
+  host timeout. A timeout now ends the process tree, and all git calls of one
+  decision share one budget.
+* `safegit install claude` writes `"onFailure": "block"`.
+* What is understood of directories, variables and here-documents only adds
+  findings; it never removes one.
+* Repo-relative path rules stay on when git does not answer in time; the root is
+  then the nearest directory with a `.git` entry.
+* `git checkout|restore|reset TREE -- path`, `git worktree add`, `git init` and
+  `git clone` are judged by the guarded files they write.
+* UNC paths that only appear in a command are no longer resolved.
+
+### Changed
+
+* Classifying one command is bounded to 2.5 s; `COMMAND_TOO_COMPLEX` is denied.
+* When git does not answer in time, no state-changing git command is allowed and no
+  approval is used. Writing to a share of another host needs the owner.
+* When git does not answer in time, state rules escalate (`REQUIRE_OWNER`) where a
+  complete answer may have meant `DENY`.
+
 ### Added
 
+* `safegit audit --friction`: why commands were blocked, from receipts only.
 * `safegit audit --verdict ALLOW|DENY|REQUIRE_OWNER|UNKNOWN` filters both
   tail output and whole-log summaries, in text or JSON.
 * `sim/`: isolated git simulator (temp repos, local bare remotes, runtime-generated
