@@ -410,6 +410,8 @@ class GitWritesGuardedFiles(RepoCase):
             "git clone ../dirty .claude/hooks/c -b main",
             "git restore -sold .",
             "git restore -s --output=pwned .",
+            "git checkout agent/work...old -- '*.json'",
+            "git checkout nowhere -- .",
             "git reset old -- .claude/settings.json",
             "git checkout nowhere -- .claude/settings.json",
             "git worktree add .claude/hooks/w",

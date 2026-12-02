@@ -1146,9 +1146,10 @@ def _git_write_findings(
             found = _guarded_below(absolute, target.path, raw, ctx=ctx, root=root)
         if found is not None:
             findings.append(found)
-    if source.startswith("-"):
-        # Never hand it to git: "--output=x" would be an option there.
-        return findings + [_parse_finding(["OPTION_AS_TREE"], raw)]
+    if source.startswith("-") or "..." in source:
+        # Never hand it to git: "--output=x" would be an option there, and
+        # "a...b" (a merge base) is one tree to checkout but two to diff-tree.
+        return findings + [_parse_finding(["TREE_NOT_COMPARED"], raw)]
     if source and root and not findings:
         # A whole tree or a pattern: ask which files differ from what is checked out.
         # Comparing two trees touches no index and runs no hook, filter or driver.
@@ -1162,6 +1163,11 @@ def _git_write_findings(
         )
         if len(out) >= gitstate.MAX_OUTPUT_CHARS:
             findings.append(_parse_finding(["TOO_MANY_FILES"], raw))
+        if code != 0 and any(
+            target.path in ("", ".") or set(target.path) & set("*?[") for target in targets
+        ):
+            # Not compared, and the pattern may cover guarded files.
+            findings.append(_parse_finding(["TREE_NOT_COMPARED"], raw))
         for step, name in enumerate(out.split("\0") if code == 0 else ()):
             shellscope.check_deadline(step)
             # By name first: resolving thousands of paths would cost seconds.

@@ -56,6 +56,10 @@ hidden in a footnote of the README.
 7c. **Switching branches is not a write to guarded files.** `git checkout old` may
    bring an older `.claude/settings.json` along; only a path taken from another
    tree is judged.
+7d. **Restoring guarded files from another tree is judged** (`git checkout main -- .`
+   when `.claude/settings.json` differs needs the owner). Trees are compared with
+   `git diff-tree`, which touches no index and runs no hook; a partial clone may
+   still fetch objects on git versions that ignore `GIT_NO_LAZY_FETCH`.
 8. **Aliases and functions.** `alias gs='git status'` or a shell function
    named `git` is not resolved from a command string. A command invoked
    through an alias is not recognised as git.
