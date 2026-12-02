@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import pathlib
+import shutil
+import stat
 import sys
 import time
 import unittest
@@ -278,7 +280,29 @@ class ReviewFindings(SimRegressionBase):
         self.assertLess(time.monotonic() - started, 4.0)
         self.assertEqual(limitations, [secretscan.SCAN_TRUNCATED])
         self.assertEqual(found, {})
-        time.sleep(8)  # let the orphaned filter end before the directory is removed
+        # The orphaned filter keeps the repository open until it exits. A fixed
+        # sleep raced it on slow Windows runners (WinError 32 in cleanup), so the
+        # cleanup waits until the tree is actually removable.
+        self.addCleanup(_remove_when_released, self.base, 60.0)
+
+
+def _remove_when_released(path: str, timeout: float) -> None:
+    """Remove ``path``, retrying while another process still holds files in it."""
+    def _clear_readonly(func, target, _exc_info):  # git marks objects read-only on Windows
+        os.chmod(target, stat.S_IWRITE)
+        func(target)
+
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            shutil.rmtree(path, onerror=_clear_readonly)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
 
 
 if __name__ == "__main__":
