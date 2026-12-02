@@ -453,6 +453,7 @@ def _state_for(ctx: EngineContext, directory: str) -> gitstate.RepoState:
         timeout=ctx.timeout,
         git_executable=ctx.git_executable,
         cache=ctx.state_cache,
+        full=False,
     )
 
 
@@ -1142,7 +1143,7 @@ def _git_write_findings(
     for target in targets:
         absolute = os.path.join(root if target.from_top and root else directory, target.path)
         found = _path_finding(absolute, target.path, raw, ctx=ctx, root=root)
-        if found is None and target.path not in ("", "."):
+        if found is None and target.path:
             found = _guarded_below(absolute, target.path, raw, ctx=ctx, root=root)
         if found is not None:
             findings.append(found)
@@ -1556,6 +1557,53 @@ def _op_finding(
             limitations.append("CONFLICT_STATE_CHECK_UNAVAILABLE")
             emit()
 
+    elif op.subcommand == "mv" and op.ambiguity == "mv_force":
+        if not state.available:
+            emit()
+            limitations.append(REASON_UNKNOWN_STATE)
+            return findings, limitations
+        dest = op.positionals[-1] if op.positionals else ""
+        sources = op.positionals[:-1] if len(op.positionals) >= 2 else ()
+        base_dir = cwd or state.root
+        dest_abs = dest if os.path.isabs(dest) else os.path.join(base_dir, dest)
+        if dest and os.path.isdir(dest_abs) and sources:
+            targets = [
+                os.path.join(dest, os.path.basename(src.rstrip("/\\")))
+                for src in sources
+            ]
+        else:
+            targets = [dest] if dest else ["."]
+        evidence["target"] = dest or "."
+        dirty_targets: list[tuple[str, int]] = []
+        unknown_target = False
+        for target in targets:
+            dirty = _path_has_local_changes(ctx, state, target, cwd=base_dir)
+            if dirty > 0:
+                dirty_targets.append((target, dirty))
+            elif dirty < 0:
+                unknown_target = True
+        if dirty_targets:
+            evidence["local_changes_at_target"] = sum(n for _, n in dirty_targets)
+            emit(
+                final_verdict=DENY,
+                final_reason=REASON_DENY_DATA_LOSS,
+                final_detail="mv --force overwrites %s which has local changes"
+                % ", ".join(t for t, _ in dirty_targets),
+                extra={"data_loss_confirmed": True},
+            )
+            return findings, limitations
+        if unknown_target:
+            limitations.append("PATH_DIRT_CHECK_UNAVAILABLE")
+            emit()
+            return findings, limitations
+        evidence["local_changes_at_target"] = 0
+        emit(
+            final_verdict=REQUIRE_OWNER,
+            final_reason=REASON_REQUIRE_OWNER,
+            final_detail="mv --force may overwrite existing destination %s" % (dest or "."),
+        )
+        return findings, limitations
+
     elif rule in (gitop.RULE_CHECKOUT_DISCARD, gitop.RULE_RESTORE_WORKTREE):
         target = op.path_hint or (op.positionals[-1] if op.positionals else ".")
         forced = bool(op.flags & {"-f", "--force", "--discard-changes"})
@@ -1636,11 +1684,21 @@ def _op_finding(
         emit()
 
     elif rule == gitop.RULE_BRANCH_DELETE_FORCE:
-        # `branch -D a b c` deletes every listed branch; `branch -f`,
+        # `branch -D a b c` deletes every listed branch; `branch -f`, `-M`, `-C`,
         # `checkout -B` and `switch -C` reset one branch to a start point.
         if op.ambiguity == "branch_reset":
             branches = [op.branch_hint] if op.branch_hint else []
             base = op.refspecs[0] if op.refspecs else "HEAD"
+            protected = [b for b in branches if _is_protected_branch(b, policy)]
+            if protected:
+                evidence["branch"] = " ".join(branches)
+                evidence["protected_branch"] = protected[0]
+                emit(
+                    final_verdict=most_restrictive(verdict, REQUIRE_OWNER),
+                    final_reason=REASON_REQUIRE_OWNER_BRANCH,
+                    final_detail="force-moving protected branch %s" % ", ".join(protected),
+                )
+                return findings, limitations
         else:
             branches = list(op.positionals) or ([op.branch_hint] if op.branch_hint else [])
             base = "HEAD"
@@ -1739,14 +1797,22 @@ def _op_finding(
 
     elif rule == gitop.RULE_STASH_DESTROY:
         if state.available:
-            evidence["stash_count"] = state.stash_count
-            if state.stash_count == 0:
-                emit(
-                    final_verdict=ALLOW,
-                    final_reason=REASON_ALLOW_NO_EFFECT,
-                    final_detail="no stash entries exist",
+            stashes = state.stash_count
+            if stashes < 0:
+                stashes = gitstate.count_stashes(
+                    state, timeout=ctx.timeout, git_executable=ctx.git_executable
                 )
-                return findings, limitations
+            if stashes >= 0:
+                evidence["stash_count"] = stashes
+                if stashes == 0:
+                    emit(
+                        final_verdict=ALLOW,
+                        final_reason=REASON_ALLOW_NO_EFFECT,
+                        final_detail="no stash entries exist",
+                    )
+                    return findings, limitations
+            else:
+                limitations.append("STASH_STATE_UNAVAILABLE")
         emit()
 
     elif rule in (
@@ -1856,15 +1922,16 @@ def _op_finding(
 
 
 def _path_has_local_changes(
-    ctx: EngineContext, state: gitstate.RepoState, target: str
+    ctx: EngineContext, state: gitstate.RepoState, target: str, *, cwd: str = ""
 ) -> int:
     """Return the number of dirty files at a path, or -1 when unknown."""
     if not state.available or not state.root:
         return -1
     env = gitstate.build_env()
+    run_cwd = cwd if cwd and os.path.isdir(cwd) else state.root
     code, stdout, _ = gitstate.run_git(
         ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", target],
-        cwd=state.root,
+        cwd=run_cwd,
         timeout=ctx.timeout,
         env=env,
         git_executable=ctx.git_executable,
@@ -2202,16 +2269,18 @@ def _command_findings(
     if parsed.unknown_reasons:
         limitations.extend(parsed.unknown_reasons)
         findings.append(_parse_finding(parsed.unknown_reasons, command))
+    invocations = gitop.resolve_invocations(parsed)
     reporoot = ""
-    if gitop.resolve_invocations(parsed) or _command_path_tokens(parsed):
+    if invocations:
         state = _state_for(ctx, base)
         reporoot = _guard_root(state, base)
+    elif _command_path_tokens(parsed):
+        reporoot = _guard_root(gitstate.RepoState(available=False, reason=""), base)
     path_findings, warnings = _conservative_path_findings(
         parsed, command, ctx=ctx, reporoot=reporoot
     )
     findings.extend(path_findings)
     limitations.extend(warnings)
-    invocations = gitop.resolve_invocations(parsed)
     if not invocations and not path_findings:
         evidence.setdefault("scope", "no_guarded_action")
     for invocation in invocations:

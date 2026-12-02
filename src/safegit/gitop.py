@@ -459,6 +459,7 @@ _KNOWN_LONG_OPTIONS: dict[str, frozenset[str]] = {
             "--reason",
         }
     ),
+    "mv": frozenset({"--force", "--dry-run", "--verbose"}),
     "tag": frozenset(
         {
             "--delete",
@@ -1017,7 +1018,23 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
                 RULE_BRANCH_DELETE_SAFE,
                 branch_hint=positionals[0] if positionals else None,
             )
-        elif _flag_present(flags, "-m", "-M", "--move", "-c", "-C", "--copy"):
+        elif _flag_present(flags, "-M", "-C") or (
+            _flag_present(flags, "-m", "--move", "-c", "--copy")
+            and _flag_present(flags, "-f", "--force")
+        ):
+            if positionals:
+                dest = positionals[-1]
+                source = positionals[0] if len(positionals) >= 2 else "HEAD"
+                add(
+                    RULE_BRANCH_DELETE_FORCE,
+                    branch_hint=dest,
+                    refspecs=(source,),
+                    detail="forced branch move/copy overwrites an existing destination branch",
+                    ambiguity="branch_reset",
+                )
+            else:
+                add(RULE_BRANCH_RENAME, branch_hint=None)
+        elif _flag_present(flags, "-m", "--move", "-c", "--copy"):
             add(
                 RULE_BRANCH_RENAME,
                 branch_hint=positionals[0] if positionals else None,
@@ -1049,6 +1066,19 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             "--format",
         ):
             add(RULE_NON_DESTRUCTIVE, detail="branch listing")
+        elif len(positionals) in (1, 2) and not _flag_present(
+            flags,
+            _UNKNOWN_LONG_MARKER,
+            "--unset-upstream",
+            "--set-upstream-to",
+            "-u",
+            "--edit-description",
+        ):
+            add(
+                RULE_NON_DESTRUCTIVE,
+                branch_hint=positionals[0],
+                detail="branch creation",
+            )
 
     elif subcommand in ("checkout", "switch"):
         path_like = [p for p in positionals if p in (".", "..", "*") or "*" in p]
@@ -1260,6 +1290,25 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
     elif subcommand == "merge":
         add(RULE_MERGE, branch_hint=positionals[0] if positionals else None)
 
+    elif subcommand == "mv":
+        if _flag_present(flags, "-n", "--dry-run"):
+            add(RULE_NON_DESTRUCTIVE, detail="mv --dry-run only previews")
+        elif _flag_present(flags, "-f", "--force"):
+            add(
+                RULE_RESTORE_WORKTREE,
+                path_hint=positionals[-1] if positionals else None,
+                detail="mv --force overwrites an existing destination",
+                ambiguity="mv_force",
+            )
+        elif len(positionals) >= 2 and not any(
+            any(ch in p for ch in "{}*?[$") for p in positionals
+        ):
+            add(
+                RULE_NON_DESTRUCTIVE,
+                path_hint=positionals[-1],
+                detail="mv renames tracked files",
+            )
+
     elif subcommand == "rm":
         if _flag_present(flags, "--cached") and not _flag_present(
             flags, "-f", "--force"
@@ -1384,6 +1433,11 @@ def written_paths(invocation: GitInvocation) -> tuple[str, list[WrittenPath]]:
     subcommand, rest = tokens[0], tokens[1:]
     if subcommand in _VALUE_OPTIONS:
         return "", _created_paths(subcommand, rest)
+    if subcommand == "mv":
+        flags, positionals = _parse_flags(rest, "mv")
+        if _flag_present(flags, "-n", "--dry-run") or len(positionals) < 2:
+            return "", []
+        return "", [WrittenPath(path, path) for path in positionals if path]
     if subcommand not in ("checkout", "reset", "restore"):
         return "", []
     before, paths = rest, []

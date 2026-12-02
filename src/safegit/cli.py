@@ -16,16 +16,13 @@ from . import (
     __version__,
     approvals,
     engine,
-    friction,
     gitop,
     gitstate,
 )
 from . import (
     policy as policy_module,
 )
-from . import preflight as preflight_module
 from . import receipt as receipt_module
-from .preflight import FAIL, WARN
 from .verdicts import (
     ALLOW,
     DENY,
@@ -361,6 +358,9 @@ def _hook_reason(decision: engine.Decision) -> str:
 
 
 def cmd_preflight(args: argparse.Namespace) -> int:
+    from . import preflight as preflight_module
+    from .preflight import FAIL, WARN
+
     repo = os.path.abspath(args.repo or os.getcwd())
     try:
         policy = _load_policy(args, repo)
@@ -660,6 +660,8 @@ def cmd_audit(args: argparse.Namespace) -> int:
             repo_root=gitstate.find_repo_root(cwd, git_executable=args.git or "git"),
         )
     if args.friction:
+        from . import friction
+
         report = friction.analyse(path)
         if args.json:
             _print_json(report.to_dict())

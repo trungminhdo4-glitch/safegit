@@ -101,7 +101,7 @@ class RepoState:
             "unstaged": self.unstaged,
             "untracked": self.untracked,
             "conflicted": self.conflicted,
-            "stash_count": self.stash_count,
+            "stash_count": max(self.stash_count, 0),
             "worktrees": list(self.worktrees),
             "default_branch": self.default_branch,
             "upstream": self.upstream,
@@ -146,6 +146,9 @@ class ProbeBudget:
         # Set once git left a question of this decision open.
         self.unanswered = False
         self._start = time.monotonic()
+        # Per-decision memoization of read-only git calls; discarded when the
+        # decision_budget() context exits so state is never stale across calls.
+        self._git_cache: dict[tuple[str, str, tuple[str, ...], str], tuple[int, str, str]] = {}
 
     @property
     def elapsed(self) -> float:
@@ -209,12 +212,24 @@ def run_git(
     git_executable: str,
     budget: ProbeBudget | None = None,
 ) -> tuple[int, str, str]:
-    for limit in (budget, _DECISION_BUDGET.get()):
+    decision = _DECISION_BUDGET.get()
+    for limit in (budget, decision):
         if limit is not None:
             if limit.exhausted:
                 _unanswered()
                 return (-4, "", STATE_REASON_BUDGET)
             timeout = limit.clamp(timeout)
+    cache_key: tuple[str, str, tuple[str, ...], str] | None = None
+    if decision is not None:
+        cache_key = (
+            git_executable,
+            os.path.normcase(os.path.abspath(cwd)),
+            tuple(args),
+            env.get("GIT_NO_LAZY_FETCH", ""),
+        )
+        cached = decision._git_cache.get(cache_key)
+        if cached is not None:
+            return cached
     command = [
         git_executable,
         "-c",
@@ -237,7 +252,10 @@ def run_git(
         return (-3, "", str(exc)[:MAX_STDERR_CHARS])
     finally:
         shellscope.extend_deadline(time.monotonic() - started)
-    return code, stdout[:MAX_OUTPUT_CHARS], stderr[:MAX_STDERR_CHARS]
+    result = (code, stdout[:MAX_OUTPUT_CHARS], stderr[:MAX_STDERR_CHARS])
+    if decision is not None and cache_key is not None:
+        decision._git_cache[cache_key] = result
+    return result
 
 
 def _strip_nul(lines: str) -> list[str]:
@@ -263,12 +281,104 @@ def _count_status(porcelain: str) -> tuple[int, int, int, int]:
     return staged, unstaged, untracked, conflicted
 
 
+def _parse_status_v2(
+    porcelain: str,
+) -> tuple[str, bool, str, bool, str, int, int, int, int, int, int, list[str]]:
+    """Parse ``git status --porcelain=v2 --branch -z --untracked-files=normal --no-renames``."""
+    head = ""
+    unborn = False
+    branch = ""
+    detached = False
+    upstream = ""
+    ahead = -1
+    behind = -1
+    staged = unstaged = untracked = conflicted = 0
+    limitations: list[str] = []
+
+    entries = porcelain.split("\0")
+    index = 0
+    while index < len(entries):
+        entry = entries[index]
+        index += 1
+        if not entry:
+            continue
+        if entry.startswith("# "):
+            if entry.startswith("# branch.oid "):
+                oid = entry[len("# branch.oid ") :].strip()
+                if oid == "(initial)":
+                    unborn = True
+                    head = ""
+                else:
+                    unborn = False
+                    head = oid
+            elif entry.startswith("# branch.head "):
+                head_name = entry[len("# branch.head ") :].strip()
+                if head_name == "(detached)":
+                    branch = ""
+                    detached = True
+                else:
+                    branch = head_name
+                    detached = False
+            elif entry.startswith("# branch.upstream "):
+                upstream = entry[len("# branch.upstream ") :].strip()
+            elif entry.startswith("# branch.ab "):
+                parts = entry[len("# branch.ab ") :].split()
+                if (
+                    len(parts) == 2
+                    and parts[0].startswith("+")
+                    and parts[1].startswith("-")
+                    and parts[0][1:].isdigit()
+                    and parts[1][1:].isdigit()
+                ):
+                    ahead, behind = int(parts[0][1:]), int(parts[1][1:])
+                else:
+                    limitations.append("AHEAD_BEHIND_PARSE_FAILED")
+            continue
+        if entry.startswith("? "):
+            untracked += 1
+        elif entry.startswith("u "):
+            conflicted += 1
+        elif entry.startswith("1 ") and len(entry) >= 4:
+            xy = entry[2:4]
+            if xy[0] != ".":
+                staged += 1
+            if xy[1] != ".":
+                unstaged += 1
+        elif entry.startswith("2 ") and len(entry) >= 4:
+            xy = entry[2:4]
+            if xy[0] != ".":
+                staged += 1
+            if xy[1] != ".":
+                unstaged += 1
+            index += 1  # skip origPath entry in -z mode
+    if unborn:
+        detached = False
+    if upstream and not unborn and ahead == -1 and behind == -1:
+        upstream = ""
+    return (
+        head,
+        unborn,
+        branch,
+        detached,
+        upstream,
+        ahead,
+        behind,
+        staged,
+        unstaged,
+        untracked,
+        conflicted,
+        limitations,
+    )
+
+
 def _default_branch(
     root: str,
     timeout: float,
     env: dict[str, str],
     git_executable: str,
     budget: ProbeBudget | None = None,
+    *,
+    check_config: bool = True,
 ) -> str:
     code, stdout, _ = run_git(
         ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
@@ -280,6 +390,8 @@ def _default_branch(
     )
     if code == 0 and stdout.strip():
         return stdout.strip().split("/", 1)[-1]
+    if not check_config:
+        return ""
     code, stdout, _ = run_git(
         ["config", "--get", "init.defaultBranch"],
         cwd=root,
@@ -300,20 +412,27 @@ def probe(
     git_executable: str = "git",
     cache: dict[str, RepoState] | None = None,
     budget_seconds: float = DEFAULT_BUDGET_SECONDS,
+    full: bool = True,
 ) -> RepoState:
     """Collect read-only state for the repository containing ``directory``."""
     key = os.path.normcase(os.path.abspath(directory))
     if cache is not None and key in cache:
-        return cache[key]
+        cached = cache[key]
+        if not full or cached.stash_count >= 0 or not cached.available:
+            return cached
 
     state = _probe_uncached(
         directory,
         timeout=timeout,
         git_executable=git_executable,
         budget=ProbeBudget(budget_seconds),
+        full=full,
     )
     if cache is not None:
         cache[key] = state
+        if state.available and state.root:
+            root_key = os.path.normcase(os.path.abspath(state.root))
+            cache.setdefault(root_key, state)
     return state
 
 
@@ -323,6 +442,7 @@ def _probe_uncached(
     timeout: float,
     git_executable: str,
     budget: ProbeBudget | None = None,
+    full: bool = True,
 ) -> RepoState:
     env = build_env()
     budget = budget or ProbeBudget(timeout + 1.0)
@@ -366,32 +486,16 @@ def _probe_uncached(
         git_dir = os.path.normpath(os.path.join(root, git_dir))
 
     limitations: list[str] = []
-
-    head_code, head_out, _ = ask(
-        ["rev-parse", "--verify", "--quiet", "HEAD"],
-        cwd=root,
-        timeout=timeout,
-        env=env,
-        git_executable=git_executable,
-        budget=budget,
-    )
-    head = head_out.strip() if head_code == 0 else ""
-    unborn = head_code != 0
-
-    branch_code, branch_out, _ = ask(
-        ["symbolic-ref", "--quiet", "--short", "HEAD"],
-        cwd=root,
-        timeout=timeout,
-        env=env,
-        git_executable=git_executable,
-        budget=budget,
-    )
-    branch = branch_out.strip() if branch_code == 0 else ""
-    detached = not branch and not unborn
-
+    head = ""
+    unborn = False
+    branch = ""
+    detached = False
+    upstream = ""
+    ahead = behind = -1
     staged = unstaged = untracked = conflicted = 0
+
     status_code, status_out, status_err = ask(
-        ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--no-renames"],
+        ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--no-renames"],
         cwd=root,
         timeout=timeout,
         env=env,
@@ -399,7 +503,21 @@ def _probe_uncached(
         budget=budget,
     )
     if status_code == 0:
-        staged, unstaged, untracked, conflicted = _count_status(status_out)
+        (
+            head,
+            unborn,
+            branch,
+            detached,
+            upstream,
+            ahead,
+            behind,
+            staged,
+            unstaged,
+            untracked,
+            conflicted,
+            status_limits,
+        ) = _parse_status_v2(status_out)
+        limitations.extend(status_limits)
     elif status_code == -1:
         return RepoState(
             available=False,
@@ -413,65 +531,44 @@ def _probe_uncached(
         if status_err:
             limitations.append("STATUS_STDERR_PRESENT")
 
-    stash_code, stash_out, _ = run_git(
-        ["stash", "list", "--format=%gd"],
-        cwd=root,
-        timeout=timeout,
-        env=env,
-        git_executable=git_executable,
-        budget=budget,
-    )
-    stash_count = (
-        len([line for line in stash_out.splitlines() if line.strip()])
-        if stash_code == 0
-        else 0
-    )
-    if stash_code != 0:
-        limitations.append("STASH_STATE_UNAVAILABLE")
-
-    worktrees: list[str] = []
-    wt_code, wt_out, _ = run_git(
-        ["worktree", "list", "--porcelain"],
-        cwd=root,
-        timeout=timeout,
-        env=env,
-        git_executable=git_executable,
-        budget=budget,
-    )
-    if wt_code == 0:
-        for line in wt_out.splitlines():
-            if line.startswith("worktree "):
-                worktrees.append(line[len("worktree ") :].strip())
-    else:
-        limitations.append("WORKTREE_STATE_UNAVAILABLE")
-
-    upstream = ""
-    ahead = behind = -1
-    up_code, up_out, _ = ask(
-        ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
-        cwd=root,
-        timeout=timeout,
-        env=env,
-        git_executable=git_executable,
-        budget=budget,
-    )
-    if up_code == 0:
-        upstream = up_out.strip()
-        count_code, count_out, _ = ask(
-            ["rev-list", "--left-right", "--count", "@{upstream}...HEAD"],
+    stash_count = -1
+    worktrees: list[str] = [root]
+    if full:
+        stash_code, stash_out, _ = run_git(
+            ["stash", "list", "--format=%gd"],
             cwd=root,
             timeout=timeout,
             env=env,
             git_executable=git_executable,
+            budget=budget,
         )
-        if count_code == 0:
-            parts = count_out.split()
-            if len(parts) == 2 and all(p.isdigit() for p in parts):
-                behind, ahead = int(parts[0]), int(parts[1])
-            else:
-                limitations.append("AHEAD_BEHIND_PARSE_FAILED")
+        stash_count = (
+            len([line for line in stash_out.splitlines() if line.strip()])
+            if stash_code == 0
+            else 0
+        )
+        if stash_code != 0:
+            limitations.append("STASH_STATE_UNAVAILABLE")
+
+        worktrees = []
+        wt_code, wt_out, _ = run_git(
+            ["worktree", "list", "--porcelain"],
+            cwd=root,
+            timeout=timeout,
+            env=env,
+            git_executable=git_executable,
+            budget=budget,
+        )
+        if wt_code == 0:
+            for line in wt_out.splitlines():
+                if line.startswith("worktree "):
+                    worktrees.append(line[len("worktree ") :].strip())
         else:
-            limitations.append("AHEAD_BEHIND_UNAVAILABLE")
+            limitations.append("WORKTREE_STATE_UNAVAILABLE")
+
+    default_branch = _default_branch(
+        root, timeout, env, git_executable, budget, check_config=full
+    )
 
     if unanswered:
         return RepoState(
@@ -494,7 +591,7 @@ def _probe_uncached(
         conflicted=conflicted,
         stash_count=stash_count,
         worktrees=tuple(worktrees),
-        default_branch=_default_branch(root, timeout, env, git_executable, budget),
+        default_branch=default_branch,
         upstream=upstream,
         ahead=ahead,
         behind=behind,
@@ -503,6 +600,29 @@ def _probe_uncached(
             + (["UNTRACKED_ENTRIES_ARE_DIRECTORY_LEVEL"] if untracked else [])
         ),
     )
+
+
+def count_stashes(
+    state: RepoState,
+    *,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    git_executable: str = "git",
+    budget: ProbeBudget | None = None,
+) -> int:
+    """Count stash entries in ``state.root`` (-1 when unavailable)."""
+    if not state.available or not state.root:
+        return -1
+    code, stdout, _ = run_git(
+        ["stash", "list", "--format=%gd"],
+        cwd=state.root,
+        timeout=timeout,
+        env=build_env(),
+        git_executable=git_executable,
+        budget=budget,
+    )
+    if code != 0:
+        return -1
+    return len([line for line in stdout.splitlines() if line.strip()])
 
 
 def resolve_path_or_ref(
