@@ -20,6 +20,8 @@ import json
 import os
 import pathlib
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import Any
 
 RECEIPT_SCHEMA = "safegit.receipt/1"
@@ -37,9 +39,7 @@ def digest_payload(payload: dict[str, Any]) -> str:
 
 
 def action_digest(text: str) -> str:
-    return (
-        "sha256:" + hashlib.sha256((text or "").encode("utf-8", "replace")).hexdigest()
-    )
+    return "sha256:" + hashlib.sha256((text or "").encode("utf-8", "replace")).hexdigest()
 
 
 def build_receipt(
@@ -79,9 +79,7 @@ def build_receipt(
         "approval_id": str(decision.get("approval_id", ""))[:40],
         "action_digest": action_digest(action_text),
         "findings": findings,
-        "limitations": [
-            str(item)[:120] for item in (decision.get("limitations") or [])
-        ][:40],
+        "limitations": [str(item)[:120] for item in (decision.get("limitations") or [])][:40],
         "repository": {
             "root": str(repo.get("root", ""))[:260],
             "branch": str(repo.get("branch", ""))[:120],
@@ -112,10 +110,7 @@ def _bounded(value: Any, depth: int = 0) -> Any:
     if depth > 3:
         return "..."
     if isinstance(value, dict):
-        return {
-            str(key)[:60]: _bounded(item, depth + 1)
-            for key, item in list(value.items())[:24]
-        }
+        return {str(key)[:60]: _bounded(item, depth + 1) for key, item in list(value.items())[:24]}
     if isinstance(value, (list, tuple)):
         return [_bounded(item, depth + 1) for item in list(value)[:24]]
     if isinstance(value, str):
@@ -165,12 +160,61 @@ def append_audit(
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         line = _bounded_json_line(receipt)
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
-        _prune_audit(path, retention_days)
+        with _audit_lock(path.with_name(path.name + ".lock")):
+            with open(path, "a", encoding="utf-8", newline="\n") as handle:
+                _ = handle.write(line + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            _prune_audit(path, retention_days)
     except OSError:
         return None
     return path
+
+
+@contextmanager
+def _audit_lock(lock_path: pathlib.Path) -> Generator[None, None, None]:
+    """Serialise append + prune across processes without third-party deps."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        _lock_fd(fd)
+        try:
+            yield
+        finally:
+            _unlock_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def _lock_fd(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        if os.fstat(fd).st_size == 0:
+            _ = os.write(fd, b"\0")
+        while True:
+            try:
+                _ = os.lseek(fd, 0, os.SEEK_SET)
+                _ = msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                time.sleep(0.01)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+
+def _unlock_fd(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        _ = os.lseek(fd, 0, os.SEEK_SET)
+        _ = msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def _bounded_json_line(receipt: dict[str, Any]) -> str:
@@ -195,9 +239,7 @@ def _bounded_json_line(receipt: dict[str, Any]) -> str:
             candidate[key] = value[: max(len(value) // 2, 0)]
             line = json.dumps(candidate, sort_keys=True, default=str)
     while len(line) > MAX_AUDIT_LINE_CHARS and candidate.get("findings"):
-        candidate["findings"] = list(candidate["findings"])[
-            : len(candidate["findings"]) // 2
-        ]
+        candidate["findings"] = list(candidate["findings"])[: len(candidate["findings"]) // 2]
         line = json.dumps(candidate, sort_keys=True, default=str)
     if len(line) > MAX_AUDIT_LINE_CHARS:
         candidate = {
@@ -221,9 +263,7 @@ def _prune_audit(path: pathlib.Path, retention_days: int) -> None:
         return
     if (time.time() - stat.st_mtime) < retention_days * 86400:
         return
-    cutoff = time.strftime(
-        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - retention_days * 86400)
-    )
+    cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - retention_days * 86400))
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
@@ -237,7 +277,8 @@ def _prune_audit(path: pathlib.Path, retention_days: int) -> None:
         if str(entry.get("created_at", "")) >= cutoff:
             kept.append(line)
     try:
-        path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("\n".join(kept) + ("\n" if kept else ""))
     except OSError:
         return
 
