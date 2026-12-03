@@ -173,7 +173,7 @@ def append_audit(
     return path
 
 
-AUDIT_LOCK_TIMEOUT_SECONDS = 5.0
+AUDIT_LOCK_TIMEOUT_SECONDS = 10.0
 
 
 @contextlib.contextmanager

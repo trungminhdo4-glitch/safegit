@@ -56,7 +56,8 @@ class AuditConcurrencyTests(unittest.TestCase):
         self.path = pathlib.Path(tmp.name) / "audit.jsonl"
 
     def test_parallel_writers_lose_no_record_and_tear_no_line(self) -> None:
-        writers, per_writer = 6, 120
+        # Hooks are separate short-lived processes: many writers, few appends each.
+        writers, per_writer = 16, 30
         procs = [
             subprocess.Popen(
                 [sys.executable, "-c", WRITER, str(SRC), str(self.path), str(w), str(per_writer)]
