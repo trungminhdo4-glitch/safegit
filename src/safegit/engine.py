@@ -1607,6 +1607,7 @@ def _op_finding(
     elif rule in (gitop.RULE_CHECKOUT_DISCARD, gitop.RULE_RESTORE_WORKTREE):
         target = op.path_hint or (op.positionals[-1] if op.positionals else ".")
         forced = bool(op.flags & {"-f", "--force", "--discard-changes"})
+        paths: list[str] | None = None
         if forced and state.available:
             evidence["target"] = target
             evidence["work_in_progress"] = state.work_in_progress
@@ -1629,7 +1630,11 @@ def _op_finding(
                 state, target, timeout=ctx.timeout, git_executable=ctx.git_executable
             )
             evidence["target_resolution"] = resolved
-            if resolved == "ref":
+            if resolved == "ref" and not forced and len(op.positionals) > 1:
+                # `git checkout REF path...` overwrites the paths with their
+                # content at REF: judge the paths, not a branch switch.
+                paths = list(op.positionals[1:])
+            elif resolved == "ref":
                 if forced:
                     evidence["target"] = target
                     evidence["work_in_progress"] = state.work_in_progress
@@ -1668,15 +1673,17 @@ def _op_finding(
                     final_detail="forced checkout with a clean working tree",
                 )
                 return findings, limitations
-        if state.available and target not in (".", "..", "*"):
-            dirty = _path_has_local_changes(ctx, state, target)
-            evidence["target"] = target
+        if paths is None:
+            paths = _discard_paths(op) or [target]
+        if state.available and not any(p in (".", "..", "*") for p in paths):
+            dirty = _path_has_local_changes(ctx, state, paths, cwd=cwd or state.root)
+            evidence["target"] = " ".join(paths)
             evidence["local_changes_at_target"] = dirty
             if dirty == 0:
                 emit(
                     final_verdict=ALLOW,
                     final_reason=REASON_ALLOW_NO_LOCAL_CHANGES,
-                    final_detail="no local changes at %s" % target,
+                    final_detail="no local changes at %s" % " ".join(paths),
                 )
                 return findings, limitations
             if dirty < 0:
@@ -1922,15 +1929,25 @@ def _op_finding(
 
 
 def _path_has_local_changes(
-    ctx: EngineContext, state: gitstate.RepoState, target: str, *, cwd: str = ""
+    ctx: EngineContext,
+    state: gitstate.RepoState,
+    target: str | list[str],
+    *,
+    cwd: str = "",
 ) -> int:
-    """Return the number of dirty files at a path, or -1 when unknown."""
+    """Return the number of dirty files under the pathspec(s), or -1 when unknown.
+
+    Relative pathspecs are resolved against ``cwd``, as git resolves them.
+    """
     if not state.available or not state.root:
+        return -1
+    targets = [target] if isinstance(target, str) else list(target)
+    if not targets:
         return -1
     env = gitstate.build_env()
     run_cwd = cwd if cwd and os.path.isdir(cwd) else state.root
     code, stdout, _ = gitstate.run_git(
-        ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", target],
+        ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", *targets],
         cwd=run_cwd,
         timeout=ctx.timeout,
         env=env,
@@ -1939,6 +1956,21 @@ def _path_has_local_changes(
     if code != 0:
         return -1
     return len([entry for entry in stdout.split("\0") if entry])
+
+
+def _discard_paths(op: gitop.GitOp) -> list[str]:
+    """Pathspecs a `checkout`/`restore` discard writes to.
+
+    `restore` names its source with a flag, so every positional is a path.
+    `checkout REF -- paths` takes only what follows `--`.  Other forms list
+    every positional: a ref name checked as a pathspec matches nothing.
+    """
+    tokens = list(op.invocation.tokens)
+    if op.subcommand == "checkout" and "--" in op.flags and "--" in tokens:
+        after = tokens[tokens.index("--") + 1 :]
+        if after:
+            return after
+    return list(op.positionals)
 
 
 def _worktree_dirty_count(ctx: EngineContext, worktree: str) -> int:

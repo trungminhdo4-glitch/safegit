@@ -8,6 +8,16 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
+* `git restore` and `git checkout <paths>` now check every listed path, relative to
+  the directory git runs in. `git restore dirty clean`, `git checkout -- dirty clean`,
+  `git checkout HEAD dirty`, `git checkout BRANCH dirty` and `git restore x` from a
+  subdirectory were allowed and discarded uncommitted edits.
+* Parallel agents appending to one audit log no longer lose records: on Windows
+  about one in five records vanished or tore with 8 writers. Appends and pruning
+  are serialised with an OS file lock (stdlib only, bounded wait).
+* `audit.retention_days` is applied again. The check looked at the file's mtime
+  right after appending, so the log was never pruned.
+* CodeQL runs on pushes and pull requests to the default branch, not only weekly.
 * A git command after `cd X &&` (also `pushd`, `Set-Location`, sub-shells, blocks,
   loops, literal variables) was judged in the hook's directory instead of `X`:
   local changes, staged secrets and protected branches of `X` were not looked at.
