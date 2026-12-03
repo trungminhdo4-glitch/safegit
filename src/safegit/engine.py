@@ -1630,10 +1630,18 @@ def _op_finding(
                 state, target, timeout=ctx.timeout, git_executable=ctx.git_executable
             )
             evidence["target_resolution"] = resolved
-            if resolved == "ref" and not forced and len(op.positionals) > 1:
+            ref_paths = _pathspecs(op.positionals[1:])
+            if (
+                resolved == "ref"
+                and not forced
+                and ref_paths
+                and op.subcommand == "checkout"
+                and not (op.flags & {"-b", "-B", "--orphan"})
+            ):
                 # `git checkout REF path...` overwrites the paths with their
                 # content at REF: judge the paths, not a branch switch.
-                paths = list(op.positionals[1:])
+                # (`switch` never takes paths; `-b NAME START` names a start.)
+                paths = ref_paths
             elif resolved == "ref":
                 if forced:
                     evidence["target"] = target
@@ -1967,10 +1975,31 @@ def _discard_paths(op: gitop.GitOp) -> list[str]:
     """
     tokens = list(op.invocation.tokens)
     if op.subcommand == "checkout" and "--" in op.flags and "--" in tokens:
-        after = tokens[tokens.index("--") + 1 :]
+        after = _pathspecs(tokens[tokens.index("--") + 1 :])
         if after:
             return after
-    return list(op.positionals)
+    return _pathspecs(op.positionals)
+
+
+_REDIRECTION = re.compile(r"^(?:[0-9]*|&)(?:>>?|<)(?P<rest>.*)$")
+
+
+def _pathspecs(arguments: Any) -> list[str]:
+    """Arguments minus shell redirections the parser leaves among the
+    positionals: `2>&1`, `>out`, and `>` / `2>` together with their target.
+    A redirection target is a file the shell writes, never a git pathspec."""
+    result: list[str] = []
+    skip_next = False
+    for arg in arguments:
+        if skip_next:
+            skip_next = False
+            continue
+        match = _REDIRECTION.match(arg)
+        if match:
+            skip_next = match.group("rest") == ""
+            continue
+        result.append(arg)
+    return result
 
 
 def _worktree_dirty_count(ctx: EngineContext, worktree: str) -> int:

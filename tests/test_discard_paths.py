@@ -66,6 +66,8 @@ class DiscardPathsTests(unittest.TestCase):
             "git checkout HEAD dirty.txt",
             "git checkout feature dirty.txt",
             "git checkout feature clean.txt dirty.txt",
+            "git checkout HEAD dirty.txt 2>&1",
+            "git checkout HEAD dirty.txt > /dev/null",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.decide(command).verdict, DENY)
@@ -92,8 +94,22 @@ class DiscardPathsTests(unittest.TestCase):
                 self.assertEqual(self.decide(command, cwd=cwd).verdict, ALLOW)
 
     def test_plain_branch_switch_is_unchanged(self) -> None:
-        self.assertEqual(self.decide("git checkout feature").verdict, ALLOW)
-        self.assertEqual(self.decide("git switch feature").verdict, ALLOW)
+        # Found by replaying real agent commands: `switch` never takes paths.
+        git(self.repo.path, "branch", "other")
+        for command in (
+            "git checkout feature",
+            "git switch feature",
+            "git switch feature 2>&1",
+            "git checkout feature 2>&1 | tail -1",
+            "git switch -c fresh feature",
+            "git switch -c fresh feature 2>&1 | tail -2",
+            "git checkout -b fresh2 feature",
+            "git switch --create fresh3 other",
+            "git checkout feature > /dev/null",
+            "git checkout feature >/dev/null 2>&1",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.decide(command).verdict, ALLOW)
 
 
 if __name__ == "__main__":
