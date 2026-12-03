@@ -14,6 +14,7 @@ off by default.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -160,12 +161,69 @@ def append_audit(
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         line = _bounded_json_line(receipt)
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write(line + "\n")
-        _prune_audit(path, retention_days)
+        # Several agents append to the same log at once.  Without a lock,
+        # Windows "append" mode (seek to end, then write) lets writers
+        # overwrite each other: records vanish and lines tear.
+        with _audit_lock(path.with_name(path.name + ".lock")):
+            with open(path, "a", encoding="utf-8", newline="\n") as handle:
+                handle.write(line + "\n")
+            _prune_audit(path, retention_days)
     except OSError:
         return None
     return path
+
+
+AUDIT_LOCK_TIMEOUT_SECONDS = 5.0
+
+
+@contextlib.contextmanager
+def _audit_lock(lock_path: pathlib.Path) -> Iterator[None]:
+    """Serialise append and prune across processes (stdlib only).
+
+    The OS releases the lock when a holder dies.  A holder that hangs makes
+    waiters give up after ``AUDIT_LOCK_TIMEOUT_SECONDS`` with ``OSError``:
+    the audit stays best effort and never stalls the hook.
+    """
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        _lock_fd(fd, time.monotonic() + AUDIT_LOCK_TIMEOUT_SECONDS)
+        try:
+            yield
+        finally:
+            _unlock_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def _lock_fd(fd: int, deadline: float) -> None:
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.005)
+
+
+def _unlock_fd(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def _bounded_json_line(receipt: dict[str, Any]) -> str:
@@ -206,17 +264,30 @@ def _bounded_json_line(receipt: dict[str, Any]) -> str:
 
 
 def _prune_audit(path: pathlib.Path, retention_days: int) -> None:
+    """Drop records older than the retention window.  Caller holds the lock.
+
+    Only the first record is read on the hot path: the log is append-only,
+    so if the oldest record is inside the window, every record is.  (The
+    former mtime check could never fire right after an append, so the
+    retention setting was silently ignored and the log grew without bound.)
+    """
     if retention_days <= 0:
-        return
-    try:
-        stat = path.stat()
-    except OSError:
-        return
-    if (time.time() - stat.st_mtime) < retention_days * 86400:
         return
     cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - retention_days * 86400))
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            first = handle.readline(MAX_AUDIT_LINE_CHARS * 4 + 2)
+    except OSError:
+        return
+    try:
+        head = json.loads(first)
+        oldest = str(head.get("created_at", "")) if isinstance(head, dict) else ""
+    except json.JSONDecodeError:
+        oldest = ""  # damaged head line: rewrite, which drops it
+    if oldest and oldest >= cutoff:
+        return
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return
     kept: list[str] = []
@@ -225,12 +296,16 @@ def _prune_audit(path: pathlib.Path, retention_days: int) -> None:
             entry = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if str(entry.get("created_at", "")) >= cutoff:
+        if isinstance(entry, dict) and str(entry.get("created_at", "")) >= cutoff:
             kept.append(line)
+    tmp = path.with_name(path.name + ".prune-%d.tmp" % os.getpid())
     try:
-        path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("\n".join(kept) + ("\n" if kept else ""))
+        os.replace(tmp, path)  # a crash mid-rewrite must not truncate the log
     except OSError:
-        return
+        with contextlib.suppress(OSError):
+            tmp.unlink()
 
 
 def _iter_audit(path: pathlib.Path, verdict: str | None = None) -> Iterator[dict[str, Any]]:
