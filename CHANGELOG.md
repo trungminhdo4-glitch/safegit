@@ -6,10 +6,41 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Security
+
+* A git command after `cd X &&` (also `pushd`, `Set-Location`, sub-shells, blocks,
+  loops, literal variables) was judged in the hook's directory instead of `X`:
+  local changes, staged secrets and protected branches of `X` were not looked at.
+* A hanging clean filter kept the hook running for as long as it slept, past the
+  host timeout. A timeout now ends the process tree, and all git calls of one
+  decision share one budget.
+* `safegit install claude` writes `"onFailure": "block"`.
+* What is understood of directories, variables and here-documents only adds
+  findings; it never removes one.
+* Repo-relative path rules stay on when git does not answer in time; the root is
+  then the nearest directory with a `.git` entry.
+* `git checkout|restore|reset TREE -- path`, `git worktree add`, `git init` and
+  `git clone` are judged by the guarded files they write.
+* UNC paths that only appear in a command are no longer resolved.
+
+### Changed
+
+* Classifying one command is bounded to 2.5 s; `COMMAND_TOO_COMPLEX` is denied.
+* When git does not answer in time, no state-changing git command is allowed and no
+  approval is used. Writing to a share of another host needs the owner.
+* When git does not answer in time, state rules escalate (`REQUIRE_OWNER`) where a
+  complete answer may have meant `DENY`.
+
 ### Added
 
+* `safegit audit --friction`: why commands were blocked, from receipts only.
 * `safegit audit --verdict ALLOW|DENY|REQUIRE_OWNER|UNKNOWN` filters both
   tail output and whole-log summaries, in text or JSON.
+* `sim/`: isolated git simulator (temp repos, local bare remotes, runtime-generated
+  synthetic credentials) with a 51-scenario catalogue, seeded property tests,
+  multi-process concurrency tests and a mutation probe (`node sim/mutate.mjs`).
+* Commit preflight and `git commit` (incl. `-a`) scan added lines for
+  credential-shaped values (`secret_content`, `DENY_SECRET_CONTENT_IN_COMMIT`).
 
 ### Fixed
 
@@ -39,6 +70,27 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   one). Relative action directories are anchored at the event `cwd`.
 * `test_owner_required_exit_code_is_three` depended on the directory the suite
   was started from; it now pins `--cwd` to its temporary directory.
+* The `diff_check` finding copied the offending diff line (possibly a
+  credential) into the receipt and audit log; it now reports locations only.
+* Push decisions consider every refspec (`git push origin feature main`),
+  `push --delete a main` is denied.
+* `branch -D a b` checks every branch; `branch -f` needs the owner when it
+  drops commits.
+* `merge --abort` and `checkout --ours/--theirs` are denied when they would
+  discard hand-made conflict resolutions or edits.
+* `worktree remove --force` reads the dirt of the linked worktree itself.
+* Commands chained in one tool call are no longer judged against the state
+  before the whole call: `git add -A && git commit` scans what the add will
+  stage, `git switch main && git push` is a push to `main`, and
+  `git stash && git stash drop` is no longer "nothing to lose". Also covers
+  `commit <path>` and `commit -i`. Measured with `node sim/measure-flows.mjs`.
+* The credential scan follows hunk line counts (an added `++ ` line could hide
+  content), reads past 2 MB, ignores `-diff` attributes, and needs the owner
+  when it could not finish instead of passing silently.
+* `merge --abort` reads the target repository from its root and needs the owner
+  when staged merge results would be lost; `branch -d -f` is a forced delete; a
+  tag named like a branch no longer hides unmerged commits; wildcard refspecs
+  count as a push to a protected branch.
 
 ## 0.1.0 - release candidate
 

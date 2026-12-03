@@ -13,10 +13,10 @@ hidden in a footnote of the README.
    is not guarded. There is no OS-level access control, no container, no ACL.
 2. **A host that ignores the exit code cannot be helped.** OpenCode's plugin
    throws (fail-closed by construction). Claude Code blocks on exit 2, but a
-   hook that *fails to start* or *times out* is a non-blocking error there. The
-   internal probe budget (6 s) is far below the installed timeout (15 s), but a
-   sufficiently slow machine or a pathological repository can still exceed any
-   budget. That failure mode is a deliberate escalation, not an allow.
+   hook that *fails to start* or *times out* is a non-blocking error there unless
+   the entry says `"onFailure": "block"` (Claude Code 2.1.295 and later; written
+   by `safegit install claude`). Older versions stay fail-open. All git calls of
+   one decision share a 6 s budget and a timeout ends the whole process tree.
 3. **A live Claude Code end-to-end test was not performed** (no free execution
    path; a live model call costs money or quota). The hook protocol was
    verified against the official documentation and by executing the hook
@@ -32,17 +32,34 @@ hidden in a footnote of the README.
 
 ## Classification
 
-6. **Opaque indirection is reported, not understood.** `python run.py`,
-   `./deploy.sh`, `make release`, a `pip` script or an MCP tool that performs
-   git operations internally is out of scope by default (escalated to
-   `UNKNOWN` in the `strict` profile and in hook mode when the tool itself is
-   opaque). SafeGit does not read scripts to find out what they do.
+6. **Opaque indirection is reported, not understood.** `./deploy.sh`, `make
+   release`, `npm test`, a `pip` script or an MCP tool that performs git
+   operations internally is out of scope. An interpreter that is given a file
+   (`python run.py`) escalates to `UNKNOWN`. SafeGit does not read scripts to
+   find out what they do: reading was tried and rejected in review, because
+   loaders, globs, imports and generated code run text that was not read.
 7. **Shell semantics are approximated.** The tokeniser handles quoting,
    escaping, chaining, command substitution and the common interpreter
    wrappers. It does not implement a full shell grammar: exotic constructs
    (arrays, heredocs with expansion, process substitution, `eval`, backslash
    line continuation in the middle of a word) can defeat it. Unknown or
    unparseable input becomes `UNKNOWN`; it does not become `ALLOW`.
+7a. **Directories are followed as far as the text shows them.** `cd`, `pushd`,
+   `Set-Location`, `git -C`, literal variables and literal `for` lists are
+   resolved in addition to the current directory, which always counts too; every
+   other target makes state-dependent commands escalate. A
+   directory change inside a sourced file or a program is not seen.
+7b. **When git does not answer in time** a rule that needs its answer says
+   `REQUIRE_OWNER` where a complete answer may have meant `DENY`. Paths on a share
+   of another host are matched by name only, so writing to them needs the owner;
+   8.3 short names and trailing dots there are denied.
+7c. **Switching branches is not a write to guarded files.** `git checkout old` may
+   bring an older `.claude/settings.json` along; only a path taken from another
+   tree is judged.
+7d. **Restoring guarded files from another tree is judged** (`git checkout main -- .`
+   when `.claude/settings.json` differs needs the owner). Trees are compared with
+   `git diff-tree`, which touches no index and runs no hook; a partial clone may
+   still fetch objects on git versions that ignore `GIT_NO_LAZY_FETCH`.
 8. **Aliases and functions.** `alias gs='git status'` or a shell function
    named `git` is not resolved from a command string. A command invoked
    through an alias is not recognised as git.
@@ -115,3 +132,22 @@ hidden in a footnote of the README.
     called `safegit`; see `_owner/NAME_AVAILABILITY.md` in the release
     candidate. This is a documentation and branding problem, not a technical
     one, but it is unresolved.
+
+## Chained commands and the commit content scan
+
+* Only git effects are tracked inside one tool call, not the effects of other
+  programs: `find -exec git add`, a script that writes a file and stages it, or
+  a generator whose output is not there yet are invisible. The installed
+  pre-commit hook (`safegit install githooks`) scans the real index and is the
+  second line for these cases.
+* Content that already exists in another ref (`merge --squash`,
+  `cherry-pick -n`, `checkout <rev> -- <path>`) is not scanned again.
+* `commit --pathspec-from-file` is treated as "all tracked files".
+* A partly resolved file that still has one conflict marker counts as git
+  output, so `merge --abort` may discard that partial resolution.
+* `git branch -M a b` / `-C a b` over an existing branch is judged by
+  `git.branch.rename`, without checking which commits `b` loses.
+* Large commits (64 MB of diff, or more than about four seconds of scanning)
+  need the owner instead of passing unscanned.
+* A credential typed into the command line itself (commit message, file name)
+  is blocked, but the decision object still names the command.

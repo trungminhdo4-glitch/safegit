@@ -33,6 +33,8 @@ import binascii
 import dataclasses
 import re
 
+from . import shellscope
+
 MAX_SEGMENTS = 64
 MAX_NESTING_DEPTH = 4
 MAX_COMMAND_CHARS = 200_000
@@ -140,6 +142,12 @@ class ParsedCommand:
     # Aligned with argv: True where the token is only known at run time
     # ($VAR, ${VAR}, $(...), bash backticks, PowerShell @splat).
     dynamic: tuple[bool, ...] = ()
+    # Set by scopeparse only: directory changes before this command, oldest first.
+    steps: tuple[shellscope.Step, ...] = ()
+    # Commands of one pipeline share a number: data flows between them.
+    pipeline: int = 0
+    # Here-document bodies this command reads.
+    heredocs: tuple[str, ...] = ()
 
     @property
     def program(self) -> str:
@@ -192,6 +200,7 @@ def split_segments(
     length = len(command)
 
     while index < length:
+        shellscope.check_deadline(index)
         char = command[index]
 
         if quote:
@@ -507,6 +516,7 @@ def _extract_groups(segment: str, dialect: str = DIALECT_BASH) -> list[str]:
     length = len(segment)
     quote: str | None = None
     while index < length:
+        shellscope.check_deadline(index)
         char = segment[index]
         if quote != "'" and char == escape and index + 1 < length:
             index += 2
@@ -551,6 +561,7 @@ def _matching_close(segment: str, start: int, escape: str) -> int:
     quote: str | None = None
     length = len(segment)
     while index < length:
+        shellscope.check_deadline(index)
         char = segment[index]
         if quote != "'" and char == escape and index + 1 < length:
             index += 2
@@ -866,6 +877,7 @@ def parse(command: str, dialect: str = DIALECT_BASH) -> ParseResult:
             unknown_reasons.append("NESTING_DEPTH_EXCEEDED")
 
     while pending:
+        shellscope.check_deadline(0)
         segment, depth, from_sub, current = pending.pop(0)
         if seen >= MAX_SEGMENTS:
             unknown_reasons.append("SEGMENT_LIMIT_REACHED")

@@ -25,7 +25,7 @@ import subprocess
 from typing import Any
 
 from . import gitop  # noqa: F401  (rules referenced by docs/messages)
-from . import gitstate, policy as policy_module
+from . import gitstate, policy as policy_module, proc, secretscan
 from .verdicts import DENY, REQUIRE_OWNER
 
 FAIL = "FAIL"
@@ -108,17 +108,8 @@ def _git(
         "color.ui=false",
     ] + args
     try:
-        completed = subprocess.run(
-            command,
-            cwd=cwd,
-            env=gitstate.build_env(),
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            input=input_text,
+        code, stdout, stderr = proc.run_bounded(
+            command, cwd=cwd, env=gitstate.build_env(), timeout=timeout, input_text=input_text
         )
     except FileNotFoundError:
         return (-2, "", "git executable not found")
@@ -126,7 +117,7 @@ def _git(
         return (-1, "", "timeout")
     except OSError as exc:
         return (-3, "", str(exc)[:400])
-    return completed.returncode, completed.stdout or "", (completed.stderr or "")[:400]
+    return code, stdout, stderr[:400]
 
 
 def _split_nul(text: str) -> list[str]:
@@ -256,13 +247,17 @@ def run_preflight(
                 )
             )
         else:
+            # `--check` prints "path:line: problem" followed by the offending
+            # diff line. Only the location is reported: the content line may
+            # hold a credential and would land in the receipt and audit log.
+            locations = [line for line in detail if line and line[0] not in "+- "]
             findings.append(
                 PreflightFinding(
                     check="diff_check",
                     severity=FAIL if preflight_config.block_conflict_markers else WARN,
                     message="`git diff --cached --check` reported %d problem(s)"
-                    % len(detail),
-                    paths=[line[:200] for line in detail[:MAX_LISTED_PATHS]],
+                    % len(locations),
+                    paths=[line[:200] for line in locations[:MAX_LISTED_PATHS]],
                 )
             )
 
@@ -417,6 +412,29 @@ def run_preflight(
                 paths=secret_hits,
             )
         )
+    if staged_files:
+        content_hits, content_limitations = secretscan.scan_staged(
+            root, timeout=timeout, git_executable=git_executable
+        )
+        limitations.extend(content_limitations)
+        if content_hits:
+            findings.append(
+                PreflightFinding(
+                    check="secret_content",
+                    severity=FAIL,
+                    message="staged lines contain credential-shaped values (%s)"
+                    % ",".join(sorted({k for kinds in content_hits.values() for k in kinds})),
+                    paths=sorted(content_hits),
+                )
+            )
+        elif secretscan.INCOMPLETE.intersection(content_limitations):
+            findings.append(
+                PreflightFinding(
+                    check="secret_content",
+                    severity=WARN,
+                    message="staged content could not be scanned completely for credentials",
+                )
+            )
     if protected_hits and preflight_config.block_denied_paths:
         findings.append(
             PreflightFinding(
@@ -597,7 +615,7 @@ def verdict_for_preflight(result: PreflightResult, policy: policy_module.Policy)
         return "ALLOW"
     for finding in result.findings:
         if finding.severity == FAIL:
-            if finding.check in ("secret_paths", "protected_paths"):
+            if finding.check in ("secret_paths", "protected_paths", "secret_content"):
                 return policy.rule_verdict(policy_module.FS_SECRET_WRITE)
             if finding.check in ("ci_paths", "generated_paths"):
                 return REQUIRE_OWNER
