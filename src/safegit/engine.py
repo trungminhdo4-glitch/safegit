@@ -159,6 +159,7 @@ _ALTERNATIVES: dict[str, str] = {
     gitop.RULE_HISTORY_FILTER: "rewriting history is irreversible; ask the owner to approve it",
     gitop.RULE_HISTORY_EXPIRE: "leave the reflog intact so work stays recoverable",
     gitop.RULE_WORKTREE_REMOVE: "commit the worktree changes first",
+    gitop.RULE_RM_TRACKED: "use 'git rm --cached <path>' to untrack without deleting the working-tree file",
     gitop.RULE_ADD_ALL: "stage explicit paths instead of everything",
     gitop.RULE_HOOK_BYPASS: "let the configured hooks run; do not bypass verification",
     policy_module.FS_PROTECTED_WRITE: "edit the file as the owner, outside of the agent session",
@@ -1790,8 +1791,9 @@ def _op_finding(
     elif rule == gitop.RULE_WORKTREE_REMOVE:
         target = op.path_hint or ""
         if state.available and target:
+            base_dir = cwd or ctx.cwd
             absolute = (
-                target if os.path.isabs(target) else os.path.join(ctx.cwd, target)
+                target if os.path.isabs(target) else os.path.join(base_dir, target)
             )
             # A linked worktree has its own index: its dirt is only visible from
             # inside it (the main checkout cannot even name a sibling path).
@@ -1826,8 +1828,76 @@ def _op_finding(
                         final_detail="no stash entries exist",
                     )
                     return findings, limitations
+                if op.path_hint and not effects.stashed:
+                    owner_info = gitstate.stash_owner_worktree(
+                        state,
+                        op.path_hint,
+                        timeout=ctx.timeout,
+                        git_executable=ctx.git_executable,
+                    )
+                    if owner_info is not None:
+                        stash_branch, owner_wt = owner_info
+                        ref_label = gitstate.normalize_stash_ref(op.path_hint) or op.path_hint
+                        evidence["stash_ref"] = ref_label
+                        evidence["stash_branch"] = stash_branch
+                        evidence["owner_worktree"] = owner_wt
+                        emit(
+                            final_detail="stash drop deletes %s created on branch %s (active in worktree %s)"
+                            % (ref_label, stash_branch, owner_wt),
+                        )
+                        return findings, limitations
             else:
                 limitations.append("STASH_STATE_UNAVAILABLE")
+        emit()
+
+    elif op.subcommand == "stash" and op.ambiguity == "stash_pop":
+        if state.available and not effects.stashed:
+            stash_ref = op.path_hint or "stash@{0}"
+            owner_info = gitstate.stash_owner_worktree(
+                state,
+                stash_ref,
+                timeout=ctx.timeout,
+                git_executable=ctx.git_executable,
+            )
+            if owner_info is not None and policy.rule_verdict(gitop.RULE_STASH_DESTROY) != ALLOW:
+                stash_branch, owner_wt = owner_info
+                ref_label = gitstate.normalize_stash_ref(stash_ref) or stash_ref
+                evidence["stash_ref"] = ref_label
+                evidence["stash_branch"] = stash_branch
+                evidence["owner_worktree"] = owner_wt
+                evidence["current_branch"] = state.branch
+                emit(
+                    final_verdict=REQUIRE_OWNER,
+                    final_reason=REASON_REQUIRE_OWNER,
+                    final_detail="stash pop would drop %s created on branch %s (active in worktree %s); "
+                    "use 'git stash apply %s' to inspect without deleting another worktree's stash"
+                    % (ref_label, stash_branch, owner_wt, ref_label),
+                    rule_override=gitop.RULE_STASH_DESTROY,
+                )
+                return findings, limitations
+        emit()
+
+    elif rule == gitop.RULE_RM_TRACKED:
+        forced = bool(op.flags & {"-f", "--force"}) and "--cached" not in op.flags
+        paths = _pathspecs(op.positionals)
+        if forced and state.available and paths:
+            if any(p in ("*",) for p in paths):
+                dirty = state.staged + state.unstaged
+            else:
+                dirty = _path_has_local_changes(ctx, state, paths, cwd=cwd or state.root)
+            evidence["target"] = " ".join(paths)
+            evidence["local_changes_at_target"] = dirty
+            if dirty > 0:
+                emit(
+                    final_verdict=DENY,
+                    final_reason=REASON_DENY_DATA_LOSS,
+                    final_detail="rm --force permanently deletes %d file(s) with uncommitted changes (%s)"
+                    % (dirty, " ".join(paths)),
+                    extra={"data_loss_confirmed": True},
+                )
+                return findings, limitations
+            if dirty < 0:
+                limitations.append("PATH_DIRT_CHECK_UNAVAILABLE")
         emit()
 
     elif rule in (

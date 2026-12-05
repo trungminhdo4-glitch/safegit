@@ -19,6 +19,7 @@ import contextvars
 import dataclasses
 import os
 import pathlib
+import re
 import subprocess
 import time
 from collections.abc import Iterator
@@ -600,6 +601,105 @@ def _probe_uncached(
             + (["UNTRACKED_ENTRIES_ARE_DIRECTORY_LEVEL"] if untracked else [])
         ),
     )
+
+
+_STASH_REF_PATTERN = re.compile(r"^stash@\{\d+\}$")
+_STASH_SUBJECT_BRANCH = re.compile(r"^(?:WIP on|On) ([^:]+):")
+
+
+def normalize_stash_ref(raw_ref: str) -> str:
+    """Normalise a stash reference (``""``/``"0"`` -> ``"stash@{0}"``), or ``""`` if unsafe."""
+    ref = raw_ref.strip()
+    if not ref:
+        return "stash@{0}"
+    if ref.isdigit():
+        return "stash@{%s}" % ref
+    if _STASH_REF_PATTERN.match(ref):
+        return ref
+    return ""
+
+
+def stash_owner_worktree(
+    state: RepoState,
+    stash_ref: str = "stash@{0}",
+    *,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    git_executable: str = "git",
+    budget: ProbeBudget | None = None,
+) -> tuple[str, str] | None:
+    """Return ``(stash_branch, sibling_worktree_path)`` if ``stash_ref`` belongs to an active sibling worktree.
+
+    All linked worktrees of a repository share one ``refs/stash`` stack.  In a
+    single-worktree checkout, ``stash, switch, pop`` is normal workflow and returns
+    ``None``.  When linked worktrees exist and the target stash entry was recorded
+    on a different branch that is currently checked out in another worktree,
+    ``stash pop`` or ``stash drop`` would destroy that sibling agent's stashed work.
+    """
+    if not state.available or not state.root:
+        return None
+    normalized = normalize_stash_ref(stash_ref)
+    if not normalized:
+        return None
+    env = build_env()
+    wt_code, wt_out, _ = run_git(
+        ["worktree", "list", "--porcelain"],
+        cwd=state.root,
+        timeout=timeout,
+        env=env,
+        git_executable=git_executable,
+        budget=budget,
+    )
+    if wt_code != 0:
+        return None
+    worktree_branches: list[tuple[str, str]] = []
+    cur_wt = ""
+    cur_branch = ""
+    for line in wt_out.splitlines() + [""]:
+        if not line.strip():
+            if cur_wt:
+                worktree_branches.append((cur_wt, cur_branch))
+            cur_wt = ""
+            cur_branch = ""
+            continue
+        if line.startswith("worktree "):
+            cur_wt = line[len("worktree ") :].strip()
+        elif line.startswith("branch refs/heads/"):
+            cur_branch = line[len("branch refs/heads/") :].strip()
+    if len(worktree_branches) <= 1:
+        return None
+
+    show_code, show_out, _ = run_git(
+        ["show", "-s", "--format=%s", normalized],
+        cwd=state.root,
+        timeout=timeout,
+        env=env,
+        git_executable=git_executable,
+        budget=budget,
+    )
+    if show_code != 0 or not show_out.strip():
+        return None
+    match = _STASH_SUBJECT_BRANCH.match(show_out.splitlines()[0].strip())
+    if not match:
+        return None
+    stash_branch = match.group(1).strip()
+    if not stash_branch or stash_branch == state.branch:
+        return None
+
+    try:
+        self_key = os.path.normcase(os.path.realpath(state.root))
+    except OSError:
+        self_key = os.path.normcase(os.path.abspath(state.root))
+
+    for wt_path, wt_branch in worktree_branches:
+        if wt_branch != stash_branch:
+            continue
+        try:
+            wt_key = os.path.normcase(os.path.realpath(wt_path))
+        except OSError:
+            wt_key = os.path.normcase(os.path.abspath(wt_path))
+        if wt_key != self_key:
+            return (stash_branch, wt_path)
+    return None
 
 
 def count_stashes(

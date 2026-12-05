@@ -460,6 +460,17 @@ _KNOWN_LONG_OPTIONS: dict[str, frozenset[str]] = {
         }
     ),
     "mv": frozenset({"--force", "--dry-run", "--verbose"}),
+    "rm": frozenset(
+        {
+            "--force",
+            "--dry-run",
+            "--cached",
+            "--ignore-unmatch",
+            "--quiet",
+            "--pathspec-from-file",
+            "--pathspec-file-nul",
+        }
+    ),
     "tag": frozenset(
         {
             "--delete",
@@ -1158,15 +1169,26 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
 
     elif subcommand == "stash":
         action = positionals[0] if positionals else ""
+        stash_target = positionals[1] if len(positionals) >= 2 else "stash@{0}"
         if action in ("drop", "clear"):
-            add(RULE_STASH_DESTROY, detail="deletes stashed work permanently")
+            add(
+                RULE_STASH_DESTROY,
+                path_hint=stash_target if action == "drop" else None,
+                detail="deletes stashed work permanently",
+            )
+        elif action == "pop":
+            add(
+                RULE_NON_DESTRUCTIVE,
+                path_hint=stash_target,
+                detail="stash pop",
+                ambiguity="stash_pop",
+            )
         elif action in (
             "",
             "push",
             "save",
             "list",
             "show",
-            "pop",
             "apply",
             "branch",
             "create",
@@ -1310,8 +1332,12 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             )
 
     elif subcommand == "rm":
-        if _flag_present(flags, "--cached") and not _flag_present(
-            flags, "-f", "--force"
+        if _flag_present(flags, "-n", "--dry-run") and not _flag_present(
+            flags, _UNKNOWN_LONG_MARKER
+        ):
+            add(RULE_NON_DESTRUCTIVE, detail="rm --dry-run only previews")
+        elif _flag_present(flags, "--cached") and not _flag_present(
+            flags, "-f", "--force", _UNKNOWN_LONG_MARKER
         ):
             add(RULE_NON_DESTRUCTIVE, detail="rm --cached only unstages")
         else:
