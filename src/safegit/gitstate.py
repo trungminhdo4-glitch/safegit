@@ -52,6 +52,17 @@ STATE_REASON_ERROR = "GIT_PROBE_ERROR"
 
 
 @dataclasses.dataclass(frozen=True)
+class WorktreeEntry:
+    """Single worktree stanza parsed from ``git worktree list --porcelain``."""
+
+    path: str
+    branch: str = ""
+    locked: bool = False
+    prunable: bool = False
+    bare: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
 class RepoState:
     available: bool
     reason: str
@@ -68,6 +79,7 @@ class RepoState:
     conflicted: int = 0
     stash_count: int = 0
     worktrees: tuple[str, ...] = ()
+    worktree_entries: tuple[WorktreeEntry, ...] = ()
     default_branch: str = ""
     upstream: str = ""
     ahead: int = -1
@@ -385,6 +397,7 @@ def _probe_uncached(
     if stash_code != 0:
         limitations.append("STASH_STATE_UNAVAILABLE")
 
+    worktree_entries: tuple[WorktreeEntry, ...] = ()
     worktrees: list[str] = []
     wt_code, wt_out, _ = run_git(
         ["worktree", "list", "--porcelain"],
@@ -395,9 +408,8 @@ def _probe_uncached(
         budget=budget,
     )
     if wt_code == 0:
-        for line in wt_out.splitlines():
-            if line.startswith("worktree "):
-                worktrees.append(line[len("worktree ") :].strip())
+        worktree_entries = _parse_worktree_porcelain(wt_out)
+        worktrees = [entry.path for entry in worktree_entries]
     else:
         limitations.append("WORKTREE_STATE_UNAVAILABLE")
 
@@ -445,6 +457,7 @@ def _probe_uncached(
         conflicted=conflicted,
         stash_count=stash_count,
         worktrees=tuple(worktrees),
+        worktree_entries=worktree_entries,
         default_branch=_default_branch(root, timeout, env, git_executable, budget),
         upstream=upstream,
         ahead=ahead,
@@ -593,3 +606,93 @@ def is_git_executable_available(git_executable: str = "git") -> bool:
     import shutil
 
     return bool(shutil.which(git_executable)) or pathlib.Path(git_executable).is_file()
+
+
+def _parse_worktree_porcelain(output: str) -> tuple[WorktreeEntry, ...]:
+    """Parse ``git worktree list --porcelain`` output into structured entries."""
+    entries: list[WorktreeEntry] = []
+    path = ""
+    branch = ""
+    locked = False
+    prunable = False
+    bare = False
+
+    def flush() -> None:
+        nonlocal path, branch, locked, prunable, bare
+        if path:
+            entries.append(
+                WorktreeEntry(
+                    path=path,
+                    branch=branch,
+                    locked=locked,
+                    prunable=prunable,
+                    bare=bare,
+                )
+            )
+        path = ""
+        branch = ""
+        locked = False
+        prunable = False
+        bare = False
+
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line:
+            flush()
+            continue
+        if line.startswith("worktree "):
+            if path:
+                flush()
+            path = line[len("worktree ") :].strip()
+        elif line.startswith("branch "):
+            ref = line[len("branch ") :].strip()
+            if ref.startswith("refs/heads/"):
+                ref = ref[len("refs/heads/") :]
+            branch = ref
+        elif line == "locked" or line.startswith("locked "):
+            locked = True
+        elif line == "prunable" or line.startswith("prunable "):
+            prunable = True
+        elif line == "bare":
+            bare = True
+    flush()
+    return tuple(entries)
+
+
+def normalize_worktree_path(path: str) -> str:
+    """Return a canonical comparable path for worktree identity checks."""
+    if not path:
+        return ""
+    try:
+        resolved = os.path.realpath(path) if os.path.exists(path) else os.path.abspath(path)
+    except OSError:
+        resolved = os.path.abspath(path)
+    return os.path.normcase(os.path.normpath(resolved))
+
+
+def other_worktree_for_branch(state: RepoState, branch: str) -> WorktreeEntry | None:
+    """Return the linked worktree entry if ``branch`` is checked out elsewhere."""
+    if not state.available or not branch:
+        return None
+    normalized_branch = branch[len("refs/heads/") :] if branch.startswith("refs/heads/") else branch
+    current_root = normalize_worktree_path(state.root)
+    for entry in state.worktree_entries:
+        if entry.branch != normalized_branch:
+            continue
+        if current_root and normalize_worktree_path(entry.path) == current_root:
+            continue
+        return entry
+    return None
+
+
+def worktree_entry_for_path(state: RepoState, path: str) -> WorktreeEntry | None:
+    """Return the worktree entry matching ``path``, if present in ``state``."""
+    if not state.available or not path:
+        return None
+    target_norm = normalize_worktree_path(path)
+    if not target_norm:
+        return None
+    for entry in state.worktree_entries:
+        if normalize_worktree_path(entry.path) == target_norm:
+            return entry
+    return None
