@@ -29,8 +29,8 @@ dependencies = []
 safegit = "safegit.cli:main"
 
 [project.urls]
-Documentation = "https://github.com/OWNER/safegit#documentation"
-Security = "https://github.com/OWNER/safegit/security/policy"
+Documentation = "https://github.com/trungminhdo4-glitch/safegit#documentation"
+Security = "https://github.com/trungminhdo4-glitch/safegit/security/policy"
 
 [tool.setuptools]
 package-dir = { "" = "src" }

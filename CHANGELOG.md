@@ -46,6 +46,26 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 * `safegit audit --friction`: why commands were blocked, from receipts only.
 * `safegit audit --verdict ALLOW|DENY|REQUIRE_OWNER|UNKNOWN` filters both
   tail output and whole-log summaries, in text or JSON.
+
+### Changed (block messages)
+
+* Block messages now say what actually helps: a branch checked out in another
+  worktree points to switching that worktree (the old hint suggested
+  `git branch -d`, which git refuses there too); removing the current worktree
+  says to run it from another worktree; a locked worktree points to the lock
+  reason; a clean worktree removal says it is clean but still owner-gated; an
+  uninspectable worktree path says why. Verdicts are unchanged.
+* Parse limitations read as sentences (e.g. "python runs a script file whose
+  content SafeGit cannot inspect ...") and keep the raw code in brackets.
+* `safegit check "git ..."` without `--command` prints a copyable correction
+  instead of argparse's "unrecognized arguments".
+
+### Added (tests and docs)
+
+* Regression tests for 18 everyday multi-worktree commands that must stay
+  ALLOW (default and strict), and a byte-identical double-build test.
+* `docs/INSTALLATION.md`: reproducible offline build and install procedure.
+
 * `sim/`: isolated git simulator (temp repos, local bare remotes, runtime-generated
   synthetic credentials) with a 51-scenario catalogue, seeded property tests,
   multi-process concurrency tests and a mutation probe (`node sim/mutate.mjs`).

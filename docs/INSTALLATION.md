@@ -13,6 +13,25 @@
   of the verified configuration - see `docs/COMPATIBILITY` notes in the release
   receipt.
 
+## Reproducible offline build and install
+
+The release artefacts are built without a build backend and without network
+access; zip timestamps are fixed, so two builds of the same commit are
+byte-identical (`tests/test_messages_and_fp_regressions.py` checks this):
+
+```bash
+python tools/build_release.py --devkit ../build-devkit --out build
+python -m venv .venv-check
+.venv-check/Scripts/python -m pip install --no-index --no-deps build/safegit-0.1.0-py3-none-any.whl
+.venv-check/Scripts/safegit doctor      # Linux/macOS: .venv-check/bin/safegit
+.venv-check/Scripts/safegit selftest
+```
+
+`--no-index --no-deps` proves the wheel installs with nothing downloaded.
+Compare `build/SHA256SUMS` with the published checksums before installing a
+downloaded wheel. `build-receipt.json` carries the build time and therefore
+differs between builds; it is not part of `SHA256SUMS`'s artefact list.
+
 ## Install the package
 
 From the release-candidate directory:
