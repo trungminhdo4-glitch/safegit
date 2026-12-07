@@ -1728,6 +1728,18 @@ def _op_finding(
         if not (state.available and branches):
             emit()
             return findings, limitations
+        for branch in branches:
+            other_wt = gitstate.other_worktree_for_branch(state, branch)
+            if other_wt is not None:
+                evidence["branch"] = branch
+                evidence["checked_out_worktree"] = other_wt.path
+                emit(
+                    final_verdict=DENY,
+                    final_reason=REASON_DENY_DATA_LOSS,
+                    final_detail="branch %s is checked out in another worktree (%s)"
+                    % (branch, other_wt.path),
+                )
+                return findings, limitations
         unmerged_by_branch: dict[str, int] = {}
         for branch in branches:
             if not gitstate.branch_exists(
@@ -1769,6 +1781,55 @@ def _op_finding(
             final_detail="branch %s is fully contained in %s" % (", ".join(branches), base),
         )
 
+    elif rule == gitop.RULE_BRANCH_DELETE_SAFE:
+        branches = list(op.positionals) or ([op.branch_hint] if op.branch_hint else [])
+        if state.available and branches:
+            for branch in branches:
+                other_wt = gitstate.other_worktree_for_branch(state, branch)
+                if other_wt is not None:
+                    evidence["branch"] = branch
+                    evidence["checked_out_worktree"] = other_wt.path
+                    emit(
+                        final_verdict=DENY,
+                        final_reason=REASON_DENY_DATA_LOSS,
+                        final_detail="branch %s is checked out in another worktree (%s)"
+                        % (branch, other_wt.path),
+                    )
+                    return findings, limitations
+        emit()
+
+    elif rule == gitop.RULE_BRANCH_RENAME:
+        if state.available and not (op.flags & {"-c", "-C", "--copy"}):
+            pos = list(op.positionals)
+            src_branch = pos[0] if len(pos) >= 2 else state.branch
+            dst_branch = pos[1] if len(pos) >= 2 else (pos[0] if pos else "")
+            force_move = bool(op.flags & {"-M", "--force", "-f"})
+            if force_move and dst_branch:
+                dst_wt = gitstate.other_worktree_for_branch(state, dst_branch)
+                if dst_wt is not None:
+                    evidence["branch"] = dst_branch
+                    evidence["checked_out_worktree"] = dst_wt.path
+                    emit(
+                        final_verdict=DENY,
+                        final_reason=REASON_DENY_DATA_LOSS,
+                        final_detail="force-renaming onto branch %s checked out in another worktree (%s)"
+                        % (dst_branch, dst_wt.path),
+                    )
+                    return findings, limitations
+            if src_branch:
+                src_wt = gitstate.other_worktree_for_branch(state, src_branch)
+                if src_wt is not None:
+                    evidence["branch"] = src_branch
+                    evidence["checked_out_worktree"] = src_wt.path
+                    emit(
+                        final_verdict=REQUIRE_OWNER,
+                        final_reason=REASON_REQUIRE_OWNER_BRANCH,
+                        final_detail="branch %s is checked out in another worktree (%s)"
+                        % (src_branch, src_wt.path),
+                    )
+                    return findings, limitations
+        emit()
+
     elif rule == gitop.RULE_COMMIT_AMEND:
         if state.available:
             published = gitstate.revision_is_published(
@@ -1795,10 +1856,29 @@ def _op_finding(
             absolute = (
                 target if os.path.isabs(target) else os.path.join(base_dir, target)
             )
+            evidence["worktree"] = target
+            if state.root and (
+                gitstate.normalize_worktree_path(absolute)
+                == gitstate.normalize_worktree_path(state.root)
+            ):
+                emit(
+                    final_verdict=DENY,
+                    final_reason=REASON_DENY_DATA_LOSS,
+                    final_detail="cannot remove the current worktree %s" % target,
+                )
+                return findings, limitations
+            wt_entry = gitstate.worktree_entry_for_path(state, absolute)
+            if wt_entry is not None and wt_entry.locked:
+                evidence["worktree_locked"] = True
+                emit(
+                    final_verdict=DENY,
+                    final_reason=REASON_DENY_DATA_LOSS,
+                    final_detail="worktree %s is locked; unlock it before removal" % target,
+                )
+                return findings, limitations
             # A linked worktree has its own index: its dirt is only visible from
             # inside it (the main checkout cannot even name a sibling path).
             dirty = _worktree_dirty_count(ctx, absolute)
-            evidence["worktree"] = target
             evidence["worktree_dirty_files"] = dirty
             if dirty > 0:
                 emit(
@@ -1810,6 +1890,30 @@ def _op_finding(
                 return findings, limitations
             if dirty < 0:
                 limitations.append("WORKTREE_DIRT_CHECK_UNAVAILABLE")
+        emit()
+
+    elif rule == gitop.RULE_WORKTREE_PRUNE:
+        if state.available and state.worktree_entries:
+            prunable = [w for w in state.worktree_entries if w.prunable and not w.locked]
+            evidence["prunable_worktrees"] = len(prunable)
+            evidence["worktree_count"] = len(state.worktrees)
+            has_expire = any(
+                flag == "--expire" or flag.startswith("--expire=") for flag in op.flags
+            )
+            if has_expire and len(state.worktrees) > 1:
+                emit(
+                    final_verdict=REQUIRE_OWNER,
+                    final_detail="worktree prune --expire with %d active worktree(s) can race with concurrent worktree setup"
+                    % len(state.worktrees),
+                )
+                return findings, limitations
+            if len(prunable) == 0:
+                emit(
+                    final_verdict=ALLOW,
+                    final_reason=REASON_ALLOW_NO_EFFECT,
+                    final_detail="no prunable worktrees exist",
+                )
+                return findings, limitations
         emit()
 
     elif rule == gitop.RULE_STASH_DESTROY:
@@ -1844,6 +1948,17 @@ def _op_finding(
                         emit(
                             final_detail="stash drop deletes %s created on branch %s (active in worktree %s)"
                             % (ref_label, stash_branch, owner_wt),
+                        )
+                        return findings, limitations
+                if len(state.worktrees) > 1:
+                    evidence["shared_worktrees"] = len(state.worktrees)
+                    limitations.append("SHARED_STASH_ACROSS_WORKTREES")
+                    if "clear" in op.positionals:
+                        emit(
+                            final_verdict=DENY,
+                            final_reason=REASON_DENY_DATA_LOSS,
+                            final_detail="stash clear discards %d stash entry(ies) shared across %d worktree(s)"
+                            % (stashes, len(state.worktrees)),
                         )
                         return findings, limitations
             else:

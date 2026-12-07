@@ -1011,7 +1011,10 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
                 detail="removes a worktree directory",
             )
         elif action == "prune":
-            add(RULE_WORKTREE_PRUNE, detail="prunes worktree metadata")
+            if _flag_present(flags, "-n", "--dry-run"):
+                add(RULE_NON_DESTRUCTIVE, detail="worktree prune dry-run")
+            else:
+                add(RULE_WORKTREE_PRUNE, detail="prunes worktree metadata")
         elif action in ("list", "add", "lock", "unlock", "move", "repair"):
             add(RULE_NON_DESTRUCTIVE, detail="worktree %s" % action)
 
