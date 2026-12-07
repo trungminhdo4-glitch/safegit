@@ -764,6 +764,7 @@ def _op_finding(
         final_detail: str = detail,
         extra: dict[str, Any] | None = None,
         rule_override: str = "",
+        final_alternative: str | None = None,
     ) -> None:
         merged = dict(evidence)
         if extra:
@@ -773,7 +774,7 @@ def _op_finding(
                 rule_id=rule_override or rule,
                 verdict=final_verdict,
                 reason_code=final_reason,
-                message=_message_for(rule, final_detail, final_verdict),
+                message=_message_for(rule, final_detail, final_verdict, final_alternative),
                 action=op.invocation.describe(),
                 evidence=merged,
             )
@@ -974,6 +975,7 @@ def _op_finding(
                     final_reason=REASON_DENY_DATA_LOSS,
                     final_detail="branch %s is checked out in another worktree (%s)"
                     % (branch, other_wt.path),
+                    final_alternative=_other_worktree_hint(other_wt.path),
                 )
                 return findings, limitations
         unmerged_by_branch: dict[str, int] = {}
@@ -1030,6 +1032,7 @@ def _op_finding(
                         final_reason=REASON_DENY_DATA_LOSS,
                         final_detail="branch %s is checked out in another worktree (%s)"
                         % (branch, other_wt.path),
+                        final_alternative=_other_worktree_hint(other_wt.path),
                     )
                     return findings, limitations
         emit()
@@ -1050,6 +1053,7 @@ def _op_finding(
                         final_reason=REASON_DENY_DATA_LOSS,
                         final_detail="force-renaming onto branch %s checked out in another worktree (%s)"
                         % (dst_branch, dst_wt.path),
+                        final_alternative=_other_worktree_hint(dst_wt.path),
                     )
                     return findings, limitations
             if src_branch:
@@ -1062,6 +1066,7 @@ def _op_finding(
                         final_reason=REASON_REQUIRE_OWNER_BRANCH,
                         final_detail="branch %s is checked out in another worktree (%s)"
                         % (src_branch, src_wt.path),
+                        final_alternative=_other_worktree_hint(src_wt.path),
                     )
                     return findings, limitations
         emit()
@@ -1100,6 +1105,10 @@ def _op_finding(
                     final_verdict=DENY,
                     final_reason=REASON_DENY_DATA_LOSS,
                     final_detail="cannot remove the current worktree %s" % target,
+                    final_alternative=(
+                        "run the removal from another worktree; git cannot remove the "
+                        "worktree the command runs in"
+                    ),
                 )
                 return findings, limitations
             wt_entry = gitstate.worktree_entry_for_path(state, absolute)
@@ -1108,7 +1117,12 @@ def _op_finding(
                 emit(
                     final_verdict=DENY,
                     final_reason=REASON_DENY_DATA_LOSS,
-                    final_detail="worktree %s is locked; unlock it before removal" % target,
+                    final_detail="worktree %s is locked" % target,
+                    final_alternative=(
+                        "a lock usually means another session is using it; check the "
+                        "reason with 'git worktree list --porcelain' before any "
+                        "'git worktree unlock'"
+                    ),
                 )
                 return findings, limitations
             # A linked worktree has its own index: its dirt is only visible from
@@ -1125,6 +1139,21 @@ def _op_finding(
                 return findings, limitations
             if dirty < 0:
                 limitations.append("WORKTREE_DIRT_CHECK_UNAVAILABLE")
+                emit(
+                    final_alternative=(
+                        "SafeGit could not inspect that worktree for uncommitted files; "
+                        "check it with 'git -C <path> status' and pass the path as git "
+                        "prints it in 'git worktree list'"
+                    )
+                )
+                return findings, limitations
+            emit(
+                final_alternative=(
+                    "the worktree has no uncommitted files; removal still deletes the "
+                    "directory, so it needs an owner approval"
+                )
+            )
+            return findings, limitations
         emit()
 
     elif rule == gitop.RULE_WORKTREE_PRUNE:
@@ -1355,7 +1384,43 @@ def _conflict_work_at_risk(
     return at_risk
 
 
-def _message_for(rule: str, detail: str, verdict: str) -> str:
+def _other_worktree_hint(path: str) -> str:
+    return (
+        "switch that worktree to another branch first ('git -C %s switch <other>'), "
+        "or finish and remove it; 'git worktree list' shows all checkouts" % path
+    )
+
+
+_PARSE_LIMIT_TEXT: dict[str, str] = {
+    "INTERPRETER_WITHOUT_COMMAND_FLAG": (
+        "%s runs a script file whose content SafeGit cannot inspect; run the git "
+        "command directly, or ask the owner to approve the script"
+    ),
+    "INDIRECT_PROGRAM_NAME": (
+        "the program name (%s) is computed at run time, so SafeGit cannot tell what runs"
+    ),
+    "COMMAND_TOO_LONG_TRUNCATED": "the command is too long to inspect completely",
+    "SEGMENT_LIMIT_REACHED": "the command chains too many sub-commands to inspect",
+    "NESTING_DEPTH_EXCEEDED": "the command nests shells or substitutions too deeply",
+    "PARSE_TRUNCATED": "the command could only be inspected partially",
+}
+
+
+def _parse_limit_message(reasons: list[str]) -> str:
+    """Human-readable explanation; the raw codes stay in brackets for grep."""
+    codes = sorted(set(reasons))
+    parts = []
+    for code in codes:
+        key, _, arg = code.partition(":")
+        text = _PARSE_LIMIT_TEXT.get(key)
+        if text is None:
+            continue
+        parts.append(text % arg if "%s" in text else text)
+    explanation = "; ".join(parts) if parts else "Command could not be fully parsed"
+    return "Cannot be decided automatically: %s [%s]" % (explanation, ",".join(codes))
+
+
+def _message_for(rule: str, detail: str, verdict: str, alternative: str | None = None) -> str:
     prefix = {
         ALLOW: "Allowed",
         DENY: "Denied",
@@ -1363,7 +1428,8 @@ def _message_for(rule: str, detail: str, verdict: str) -> str:
         UNKNOWN: "Cannot be decided automatically",
     }.get(verdict, "Decision")
     body = detail or rule
-    alternative = _ALTERNATIVES.get(rule, "")
+    if alternative is None:
+        alternative = _ALTERNATIVES.get(rule, "")
     if verdict in (DENY, REQUIRE_OWNER, UNKNOWN) and alternative:
         return "%s: %s. %s." % (prefix, body, alternative)
     return "%s: %s" % (prefix, body)
@@ -1436,8 +1502,7 @@ def evaluate(
                     rule_id="command.parse",
                     verdict=UNKNOWN,
                     reason_code=REASON_UNKNOWN_PARSE,
-                    message="Command could not be fully parsed: %s"
-                    % ",".join(sorted(set(parsed.unknown_reasons))),
+                    message=_parse_limit_message(parsed.unknown_reasons),
                     action=action.command,
                     evidence={"unknown_reasons": sorted(set(parsed.unknown_reasons))},
                 )

@@ -209,6 +209,15 @@ def cmd_check(args: argparse.Namespace) -> int:
         ctx.check_approvals = False
     started = time.perf_counter()
 
+    stray = list(getattr(args, "stray", None) or [])
+    if stray:
+        shown = " ".join(stray)
+        return _fail(
+            "check takes the command as an option, not as a positional argument.\n"
+            "  try: safegit check --command %s\n"
+            "  (quote the whole command so the shell passes it as one value)"
+            % json.dumps(shown)
+        )
     if args.command_text:
         tool_name = args.tool or "Bash"
         tool_args: dict[str, Any] = {"command": args.command_text, "cwd": cwd}
@@ -1196,6 +1205,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_check = sub.add_parser("check", help="evaluate one command or tool call")
     p_check.add_argument("--command", dest="command_text", help="shell command to evaluate")
+    # Catches `safegit check "git push --force"` (missing --command) so the
+    # error can say what to type instead of argparse's "unrecognized arguments".
+    p_check.add_argument("stray", nargs="*", help=argparse.SUPPRESS)
     p_check.add_argument("--tool", help="tool name (default: Bash)")
     p_check.add_argument("--args-json", help="raw tool arguments as JSON")
     p_check.add_argument("--cwd", help="working directory of the action")
