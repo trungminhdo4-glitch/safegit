@@ -80,6 +80,10 @@ def _print_json(payload: Any) -> None:
     sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n")
 
 
+# argparse exits with 2 on a usage error (same number as EXIT_DENIED).
+EXIT_ARGPARSE_USAGE = 2
+
+
 def _fail(message: str, code: int = EXIT_USAGE) -> int:
     sys.stderr.write("%s\n" % message)
     return code
@@ -201,6 +205,19 @@ def _git_version(git_executable: str) -> str:
 
 
 def cmd_check(args: argparse.Namespace) -> int:
+    # Checked before anything else and with argparse's exit code 2: before the
+    # hint existed, argparse rejected this call with 2, and a caller that treats
+    # 2 as "blocked" must keep getting it (Phase 10: exit codes unchanged).
+    stray = list(getattr(args, "stray", None) or [])
+    if stray:
+        shown = " ".join(stray)
+        return _fail(
+            "check takes the command as an option, not as a positional argument.\n"
+            "  try: safegit check --command %s\n"
+            "  (quote the whole command so the shell passes it as one value)"
+            % json.dumps(shown),
+            EXIT_ARGPARSE_USAGE,
+        )
     cwd = os.path.abspath(args.cwd or os.getcwd())
     try:
         policy = _load_policy(args, cwd)
@@ -215,15 +232,6 @@ def cmd_check(args: argparse.Namespace) -> int:
         ctx.check_approvals = False
     started = time.perf_counter()
 
-    stray = list(getattr(args, "stray", None) or [])
-    if stray:
-        shown = " ".join(stray)
-        return _fail(
-            "check takes the command as an option, not as a positional argument.\n"
-            "  try: safegit check --command %s\n"
-            "  (quote the whole command so the shell passes it as one value)"
-            % json.dumps(shown)
-        )
     if args.command_text:
         tool_name = args.tool or "Bash"
         tool_args: dict[str, Any] = {"command": args.command_text, "cwd": cwd}
