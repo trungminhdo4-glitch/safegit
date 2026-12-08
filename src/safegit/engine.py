@@ -458,6 +458,38 @@ def _state_for(ctx: EngineContext, directory: str) -> gitstate.RepoState:
     )
 
 
+# Rules whose guards ask about other worktrees (branch checked out elsewhere, prunable or
+# locked worktrees, the stash shared by all worktrees).
+_WORKTREE_SENSITIVE_RULES = frozenset(
+    (
+        gitop.RULE_BRANCH_DELETE_FORCE,
+        gitop.RULE_BRANCH_DELETE_SAFE,
+        gitop.RULE_BRANCH_RENAME,
+        gitop.RULE_WORKTREE_REMOVE,
+        gitop.RULE_WORKTREE_PRUNE,
+        gitop.RULE_STASH_DESTROY,
+    )
+)
+
+
+def _with_worktrees(ctx: EngineContext, state: gitstate.RepoState) -> gitstate.RepoState:
+    """The same repository with worktree entries loaded.
+
+    ``_state_for`` probes the fast way, which leaves the worktree list empty; a guard that asks
+    "is this branch or path checked out in another worktree" needs the full probe, or it would
+    always answer "no".
+    """
+    if not state.available or not state.root or state.stash_count >= 0:
+        return state
+    return gitstate.probe(
+        state.root,
+        timeout=ctx.timeout,
+        git_executable=ctx.git_executable,
+        cache=ctx.state_cache,
+        full=True,
+    )
+
+
 def _is_git_entry(path: str) -> bool:
     """What git accepts: a repository directory, or a file that names one."""
     if os.path.isfile(os.path.join(path, "commondir")):
@@ -1387,6 +1419,8 @@ def _op_finding(
 ) -> tuple[list[Finding], list[str]]:
     policy = ctx.policy
     rule = op.rule_id
+    if rule in _WORKTREE_SENSITIVE_RULES or op.ambiguity == "branch_reset":
+        state = _with_worktrees(ctx, state)
     effects = effects or sequence.Effects()
     verdict = policy.rule_verdict(rule)
     limitations: list[str] = []
@@ -1990,6 +2024,23 @@ def _op_finding(
                     rule_override=gitop.RULE_STASH_DESTROY,
                 )
                 return findings, limitations
+        emit()
+
+    elif rule == gitop.RULE_REF_WRITE and op.ambiguity == "branch_reset":
+        # git refuses to reset a branch that another worktree has checked out unless told to
+        # ignore it; doing so moves that worktree's HEAD under its uncommitted work.
+        target = gitop.force_reset_target(op.invocation.tokens)
+        other_wt = gitstate.other_worktree_for_branch(state, target) if target else None
+        if state.available and other_wt is not None:
+            evidence["branch"] = target
+            evidence["checked_out_worktree"] = other_wt.path
+            emit(
+                final_verdict=DENY,
+                final_reason=REASON_DENY_DATA_LOSS,
+                final_detail="branch %s is checked out in another worktree (%s)"
+                % (target, other_wt.path),
+            )
+            return findings, limitations
         emit()
 
     elif rule == gitop.RULE_RM_TRACKED:

@@ -836,6 +836,25 @@ def push_targets(refspecs: tuple[str, ...]) -> list[str]:
     return targets
 
 
+def force_reset_target(tokens: Iterable[str]) -> str:
+    """The branch that ``checkout -B NAME`` / ``switch -C NAME`` resets, or "" when unknown."""
+    items = list(tokens)
+    if not items:
+        return ""
+    names = ("-B",) if items[0] == "checkout" else ("-C", "--force-create")
+    for index, token in enumerate(items[1:], start=1):
+        if token == "--":
+            break
+        for name in names:
+            if token == name:
+                return items[index + 1] if index + 1 < len(items) else ""
+            if name.startswith("--") and token.startswith(name + "="):
+                return token[len(name) + 1 :]
+            if not name.startswith("--") and token.startswith(name) and len(token) > len(name):
+                return token[len(name) :]
+    return ""
+
+
 def classify_all(invocation: GitInvocation) -> list[GitOp]:
     """Classify one git invocation into every matching operation rule."""
     tokens = list(invocation.tokens)
@@ -1108,6 +1127,7 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
                 RULE_REF_WRITE,
                 detail=f"{subcommand} {'-B' if subcommand == 'checkout' else '-C'}"
                 " resets an existing branch",
+                ambiguity="branch_reset",
             )
         if _flag_present(flags, "--ours", "--theirs"):
             # Picking one side overwrites the working-tree file, including a
