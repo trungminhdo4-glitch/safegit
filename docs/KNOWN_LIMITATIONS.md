@@ -121,6 +121,12 @@ hidden in a footnote of the README.
 22. **`commit_preflight` reads the real index** and is bounded: a staged set
     larger than 400 files is sampled for the large-file check (the limitation
     is recorded), and the preflight never stages, unstages or resets anything.
+    The size limits (`max_files`, `max_added_lines`, `max_deleted_lines`) apply
+    to one commit's staged index, not to a total: an oversized change split
+    into commits that are each under the limit passes. They set review
+    granularity, not a quota. Each part still gets every content check, the
+    hook cannot be skipped and the agent cannot raise the limit
+    (`tests/test_phase10_split_commit.py`).
 
 ## Product
 
