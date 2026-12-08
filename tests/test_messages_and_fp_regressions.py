@@ -146,8 +146,17 @@ class CliUsageHintTests(unittest.TestCase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             code = cli.main(["check", "git push --force"])
-        self.assertEqual(code, cli.EXIT_USAGE)
+        # Same exit code as before the hint existed (argparse usage error = 2).
+        self.assertEqual(code, cli.EXIT_ARGPARSE_USAGE)
+        self.assertEqual(code, 2)
         self.assertIn('safegit check --command "git push --force"', err.getvalue())
+
+    def test_positional_command_exit_does_not_depend_on_the_policy(self) -> None:
+        # argparse rejected the call before any policy was read; keep that order.
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = cli.main(["check", "git push --force", "--policy", "does-not-exist.json"])
+        self.assertEqual(code, 2)
 
 
 class FalsePositiveRegressionTests(_MultiWorktreeRepo):
