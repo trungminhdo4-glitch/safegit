@@ -1773,7 +1773,7 @@ def _op_finding(
                     final_reason=REASON_DENY_DATA_LOSS,
                     final_detail="branch %s is checked out in another worktree (%s)"
                     % (branch, other_wt.path),
-                    final_alternative=_other_worktree_hint(other_wt.path),
+                    final_alternative=_other_worktree_hint(other_wt),
                 )
                 return findings, limitations
         unmerged_by_branch: dict[str, int] = {}
@@ -1830,7 +1830,7 @@ def _op_finding(
                         final_reason=REASON_DENY_DATA_LOSS,
                         final_detail="branch %s is checked out in another worktree (%s)"
                         % (branch, other_wt.path),
-                        final_alternative=_other_worktree_hint(other_wt.path),
+                        final_alternative=_other_worktree_hint(other_wt),
                     )
                     return findings, limitations
         emit()
@@ -1851,7 +1851,7 @@ def _op_finding(
                         final_reason=REASON_DENY_DATA_LOSS,
                         final_detail="force-renaming onto branch %s checked out in another worktree (%s)"
                         % (dst_branch, dst_wt.path),
-                        final_alternative=_other_worktree_hint(dst_wt.path),
+                        final_alternative=_other_worktree_hint(dst_wt),
                     )
                     return findings, limitations
             if src_branch:
@@ -1864,7 +1864,7 @@ def _op_finding(
                         final_reason=REASON_REQUIRE_OWNER_BRANCH,
                         final_detail="branch %s is checked out in another worktree (%s)"
                         % (src_branch, src_wt.path),
-                        final_alternative=_other_worktree_hint(src_wt.path),
+                        final_alternative=_other_worktree_hint(src_wt),
                     )
                     return findings, limitations
         emit()
@@ -2355,7 +2355,21 @@ def _staged_merge_results(ctx: EngineContext, state: gitstate.RepoState) -> int:
     return len(names[0] & names[1])
 
 
-def _other_worktree_hint(path: str) -> str:
+def _other_worktree_hint(wt: "gitstate.WorktreeEntry") -> str:
+    """Advice only; the verdict is decided elsewhere. Never point at a locked or missing worktree."""
+    path = wt.path
+    if wt.prunable or not os.path.isdir(path):
+        return (
+            "the directory of that worktree no longer exists (stale metadata); "
+            "'git worktree prune' removes the stale entry, then retry; "
+            "'git worktree list' shows all checkouts"
+        )
+    if wt.locked:
+        return (
+            "that worktree is locked, which usually means another session is using it; "
+            "check the reason with 'git worktree list --porcelain' and leave it to its owner "
+            "instead of switching or unlocking it"
+        )
     return (
         "switch that worktree to another branch first ('git -C %s switch <other>'), "
         "or finish and remove it; 'git worktree list' shows all checkouts" % path
