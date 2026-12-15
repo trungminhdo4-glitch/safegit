@@ -440,6 +440,17 @@ def cmd_preflight(args: argparse.Namespace) -> int:
                 result.staged_deleted,
             )
         )
+        if result.risk:
+            sb = result.risk.get("staged_bytes") or {}
+            sys.stdout.write(
+                "  risk: %s (score=%s, +%s/-%s bytes)\n"
+                % (
+                    result.risk.get("tier", "UNKNOWN"),
+                    result.risk.get("score", 0),
+                    sb.get("added_bytes", 0),
+                    sb.get("deleted_bytes", 0),
+                )
+            )
         for finding in result.findings:
             sys.stdout.write("  [%s] %s: %s\n" % (finding.severity, finding.check, finding.message))
             for path in finding.paths[:10]:
