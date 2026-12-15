@@ -25,7 +25,7 @@ import subprocess
 from typing import Any
 
 from . import gitop  # noqa: F401  (rules referenced by docs/messages)
-from . import gitstate, policy as policy_module, proc, secretscan
+from . import gitstate, policy as policy_module, proc, riskguard, secretscan
 from .verdicts import DENY, REQUIRE_OWNER
 
 FAIL = "FAIL"
@@ -69,9 +69,10 @@ class PreflightResult:
     large_files: list[str]
     findings: list[PreflightFinding]
     limitations: list[str]
+    risk: dict[str, Any] = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema": "safegit.preflight/1",
             "ok": self.ok,
             "repo_root": self.repo_root,
@@ -86,6 +87,9 @@ class PreflightResult:
             "findings": [finding.to_dict() for finding in self.findings],
             "limitations": list(self.limitations),
         }
+        if self.risk:
+            payload["risk"] = dict(self.risk)
+        return payload
 
     @property
     def failures(self) -> list[PreflightFinding]:
@@ -159,6 +163,20 @@ def run_preflight(
 
     root = state.root
     preflight_config = policy.commit_preflight
+    risk_config = riskguard.RiskConfig(
+        max_staged_added_bytes=preflight_config.max_staged_added_bytes,
+        max_staged_deleted_bytes=preflight_config.max_staged_deleted_bytes,
+        max_single_line_bytes=preflight_config.max_single_line_bytes,
+        max_branch_added_bytes=preflight_config.max_branch_added_bytes,
+        max_branch_deleted_bytes=preflight_config.max_branch_deleted_bytes,
+        max_branch_added_lines=preflight_config.max_branch_added_lines,
+        max_branch_files=preflight_config.max_branch_files,
+        max_per_commit_lines_ref=preflight_config.max_added_lines,
+        allow_metadata_only_rebase_amend=preflight_config.allow_metadata_only_rebase_amend,
+        block_placeholder_identity_on_rebase=preflight_config.block_placeholder_identity_on_rebase,
+        block_security_mechanism_edits=(policy.profile == policy_module.PROFILE_STRICT),
+        base_ref=preflight_config.base_ref,
+    )
 
     for marker, label in (
         ("MERGE_HEAD", "merge"),
@@ -180,27 +198,52 @@ def run_preflight(
                     % label,
                 )
             )
-    for directory, label in (
-        ("rebase-merge", "rebase"),
-        ("rebase-apply", "rebase"),
-    ):
-        if os.path.isdir(os.path.join(state.git_dir or "", directory)):
+    rebase_verification = riskguard.verify_metadata_only_rebase_amend(
+        root,
+        state,
+        risk_config,
+        timeout=timeout,
+        git_executable=git_executable,
+    )
+    if rebase_verification.in_rebase:
+        if rebase_verification.verified:
+            findings.append(
+                PreflightFinding(
+                    check="rebase_metadata_amend",
+                    severity=INFO,
+                    message=(
+                        "verified metadata-only rebase-exec amend "
+                        "(tree %s unchanged, onto %s, author %s)"
+                        % (
+                            rebase_verification.head_tree[:12],
+                            rebase_verification.onto[:10],
+                            rebase_verification.effective_author,
+                        )
+                    ),
+                )
+            )
+        else:
             findings.append(
                 PreflightFinding(
                     check="operation_in_progress",
                     severity=FAIL,
-                    message="a %s is still in progress; finish or abort it first"
-                    % label,
+                    message=(
+                        "a rebase is still in progress; finish or abort it first "
+                        "(metadata-only rebase check: %s)" % rebase_verification.reason
+                    ),
                 )
             )
-            break
 
     if state.detached:
         findings.append(
             PreflightFinding(
                 check="head_state",
-                severity=WARN,
-                message="HEAD is detached; a commit here is easy to lose",
+                severity=INFO if rebase_verification.verified else WARN,
+                message=(
+                    "HEAD is detached during verified metadata-only rebase-exec amend"
+                    if rebase_verification.verified
+                    else "HEAD is detached; a commit here is easy to lose"
+                ),
             )
         )
     if state.unborn:
@@ -517,6 +560,38 @@ def run_preflight(
             )
         )
 
+    risk_assessment = riskguard.evaluate_risk(
+        root,
+        state=state,
+        staged_files=staged_files,
+        binary_files=binary_files,
+        staged_added_lines=added_total,
+        config=risk_config,
+        extra_generated_patterns=preflight_config.generated_paths,
+        timeout=timeout,
+        git_executable=git_executable,
+    )
+    limitations.extend(risk_assessment.limitations)
+    for rf in risk_assessment.findings:
+        severity = rf.severity
+        # During a verified metadata-only signing-rebase amend (0-byte tree delta, non-placeholder
+        # effective identity already verified), keep informational context warnings non-blocking
+        # under --strict while keeping all FAIL/security gates active.
+        if rebase_verification.verified and rf.check in (
+            "shared_git_config_placeholder",
+            "branch_cumulative_budget",
+            "artificial_split_suspected",
+        ):
+            severity = INFO
+        findings.append(
+            PreflightFinding(
+                check=rf.check,
+                severity=severity,
+                message=rf.message,
+                paths=rf.paths,
+            )
+        )
+
     ok = not any(finding.severity == FAIL for finding in findings)
     return PreflightResult(
         ok=ok,
@@ -530,6 +605,7 @@ def run_preflight(
         large_files=[path for path, _ in large_files],
         findings=findings,
         limitations=sorted(set(limitations)),
+        risk=risk_assessment.to_dict(),
     )
 
 

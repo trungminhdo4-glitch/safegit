@@ -212,6 +212,16 @@ class CommitPreflightConfig:
     max_added_lines: int = 900
     max_deleted_lines: int = 900
     max_file_bytes: int = 5_242_880
+    max_staged_added_bytes: int = 100_000
+    max_staged_deleted_bytes: int = 100_000
+    max_single_line_bytes: int = 8_192
+    max_branch_added_bytes: int = 250_000
+    max_branch_deleted_bytes: int = 250_000
+    max_branch_added_lines: int = 2_000
+    max_branch_files: int = 60
+    allow_metadata_only_rebase_amend: bool = True
+    block_placeholder_identity_on_rebase: bool = True
+    base_ref: str = ""
     block_conflict_markers: bool = True
     block_denied_paths: bool = True
     warn_generated_paths: bool = True
@@ -414,6 +424,20 @@ def from_dict(document: dict[str, Any], *, source_path: str = "") -> Policy:
         max_added_lines=_require_int(preflight_raw, "max_added_lines", 900),
         max_deleted_lines=_require_int(preflight_raw, "max_deleted_lines", 900),
         max_file_bytes=_require_int(preflight_raw, "max_file_bytes", 5_242_880),
+        max_staged_added_bytes=_require_int(preflight_raw, "max_staged_added_bytes", 100_000),
+        max_staged_deleted_bytes=_require_int(preflight_raw, "max_staged_deleted_bytes", 100_000),
+        max_single_line_bytes=_require_int(preflight_raw, "max_single_line_bytes", 8_192),
+        max_branch_added_bytes=_require_int(preflight_raw, "max_branch_added_bytes", 250_000),
+        max_branch_deleted_bytes=_require_int(preflight_raw, "max_branch_deleted_bytes", 250_000),
+        max_branch_added_lines=_require_int(preflight_raw, "max_branch_added_lines", 2_000),
+        max_branch_files=_require_int(preflight_raw, "max_branch_files", 60),
+        allow_metadata_only_rebase_amend=_require_bool(
+            preflight_raw, "allow_metadata_only_rebase_amend", True
+        ),
+        block_placeholder_identity_on_rebase=_require_bool(
+            preflight_raw, "block_placeholder_identity_on_rebase", True
+        ),
+        base_ref=str(preflight_raw.get("base_ref", "") or ""),
         block_conflict_markers=_require_bool(
             preflight_raw, "block_conflict_markers", True
         ),
