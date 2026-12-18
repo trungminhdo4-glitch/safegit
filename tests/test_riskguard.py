@@ -1,4 +1,4 @@
-"""Unit and end-to-end tests for riskguard (risk-based guard & signing-rebase verification)."""
+﻿"""Unit and end-to-end tests for riskguard (risk-based guard & signing-rebase verification)."""
 
 from __future__ import annotations
 
@@ -237,9 +237,9 @@ class SigningRebaseVerificationTests(unittest.TestCase):
     def test_positive_metadata_only_signing_rebase_passes_without_no_verify(self) -> None:
         env = {
             "GIT_AUTHOR_NAME": "Real Owner",
-            "GIT_AUTHOR_EMAIL": "owner@example.org",
+            "GIT_AUTHOR_EMAIL": "owner@example.com",
             "GIT_COMMITTER_NAME": "Real Owner",
-            "GIT_COMMITTER_EMAIL": "owner@example.org",
+            "GIT_COMMITTER_EMAIL": "owner@example.com",
         }
         proc = _git(
             self.tmp,
@@ -253,15 +253,15 @@ class SigningRebaseVerificationTests(unittest.TestCase):
         new_tree = _git(self.tmp, "rev-parse", "HEAD^{tree}").stdout.strip()
         self.assertEqual(new_tree, self.orig_tree)
         log = _git(self.tmp, "log", "--format=%(trailers:key=Signed-off-by,valueonly)", "main..HEAD").stdout
-        signed = [line for line in log.splitlines() if "owner@example.org" in line]
+        signed = [line for line in log.splitlines() if "owner@example.com" in line]
         self.assertEqual(len(signed), 2)
 
     def test_negative_one_byte_tree_mutation_during_rebase_is_blocked(self) -> None:
         env = {
             "GIT_AUTHOR_NAME": "Real Owner",
-            "GIT_AUTHOR_EMAIL": "owner@example.org",
+            "GIT_AUTHOR_EMAIL": "owner@example.com",
             "GIT_COMMITTER_NAME": "Real Owner",
-            "GIT_COMMITTER_EMAIL": "owner@example.org",
+            "GIT_COMMITTER_EMAIL": "owner@example.com",
         }
         proc = _git(
             self.tmp,
@@ -279,9 +279,9 @@ class SigningRebaseVerificationTests(unittest.TestCase):
     def test_negative_unauthorized_new_file_during_rebase_is_blocked(self) -> None:
         env = {
             "GIT_AUTHOR_NAME": "Real Owner",
-            "GIT_AUTHOR_EMAIL": "owner@example.org",
+            "GIT_AUTHOR_EMAIL": "owner@example.com",
             "GIT_COMMITTER_NAME": "Real Owner",
-            "GIT_COMMITTER_EMAIL": "owner@example.org",
+            "GIT_COMMITTER_EMAIL": "owner@example.com",
         }
         proc = _git(
             self.tmp,
