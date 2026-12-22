@@ -469,6 +469,8 @@ def _probe_uncached(
     )
     if code == -2:
         return RepoState(available=False, reason=STATE_REASON_NO_GIT)
+    if code == -4:
+        return RepoState(available=False, reason=STATE_REASON_BUDGET)
     if code == -1:
         return RepoState(available=False, reason=STATE_REASON_TIMEOUT)
     if code != 0:
@@ -519,6 +521,14 @@ def _probe_uncached(
             status_limits,
         ) = _parse_status_v2(status_out)
         limitations.extend(status_limits)
+    elif status_code == -4:
+        return RepoState(
+            available=False,
+            reason=STATE_REASON_BUDGET,
+            root=root,
+            branch=branch,
+            head=head,
+        )
     elif status_code == -1:
         return RepoState(
             available=False,
@@ -543,6 +553,8 @@ def _probe_uncached(
             git_executable=git_executable,
             budget=budget,
         )
+        if stash_code == -4:
+            return RepoState(available=False, reason=STATE_REASON_BUDGET, root=root, branch=branch, head=head)
         stash_count = (
             len([line for line in stash_out.splitlines() if line.strip()])
             if stash_code == 0
@@ -560,6 +572,8 @@ def _probe_uncached(
             git_executable=git_executable,
             budget=budget,
         )
+        if wt_code == -4:
+            return RepoState(available=False, reason=STATE_REASON_BUDGET, root=root, branch=branch, head=head)
         if wt_code == 0:
             for line in wt_out.splitlines():
                 if line.startswith("worktree "):
@@ -576,6 +590,8 @@ def _probe_uncached(
             available=False,
             reason=STATE_REASON_BUDGET if -4 in unanswered else STATE_REASON_TIMEOUT,
         )
+    if budget.exhausted:
+        return RepoState(available=False, reason=STATE_REASON_BUDGET, root=root, branch=branch, head=head)
     return RepoState(
         available=True,
         reason=STATE_REASON_OK,
@@ -748,6 +764,7 @@ def resolve_path_or_ref(
             timeout=timeout,
             env=env,
             git_executable=git_executable,
+            budget=budget,
         )
         if code == 0:
             return "ref"
