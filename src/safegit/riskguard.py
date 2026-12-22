@@ -299,33 +299,17 @@ def _git(
     cwd: str,
     timeout: float,
     git_executable: str,
+    budget: gitstate.ProbeBudget | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
-    command = [
-        git_executable,
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "color.ui=false",
-    ] + args
-    try:
-        completed = subprocess.run(
-            command,
-            cwd=cwd,
-            env=gitstate.build_env(),
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-    except FileNotFoundError:
-        return (-2, "", "git executable not found")
-    except subprocess.TimeoutExpired:
-        return (-1, "", "timeout")
-    except OSError as exc:
-        return (-3, "", str(exc)[:400])
-    return completed.returncode, completed.stdout or "", (completed.stderr or "")[:400]
+    return gitstate.run_git(
+        args,
+        cwd=cwd,
+        timeout=timeout,
+        env=env or gitstate.build_env(),
+        git_executable=git_executable,
+        budget=budget,
+    )
 
 
 def _match_path(path: str, pattern: str) -> bool:
@@ -426,12 +410,16 @@ def measure_staged_diff_bytes(
     single_line_limit: int,
     timeout: float = gitstate.DEFAULT_TIMEOUT_SECONDS,
     git_executable: str = "git",
+    budget: gitstate.ProbeBudget | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[DiffByteStats, list[str]]:
     code, out, _ = _git(
         ["diff", "--cached", "--unified=0", "--no-color", "--no-renames"],
         cwd=repo_root,
         timeout=timeout,
         git_executable=git_executable,
+        budget=budget,
+        env=env,
     )
     if code != 0:
         return DiffByteStats(), ["STAGED_BYTE_DIFF_UNAVAILABLE"]
@@ -445,6 +433,8 @@ def _resolve_base_ref(
     *,
     timeout: float,
     git_executable: str,
+    budget: gitstate.ProbeBudget | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[str, str]:
     """Return ``(base_ref_label, merge_base_sha)`` or ``("", "")``."""
     candidates: list[str] = []
@@ -466,7 +456,11 @@ def _resolve_base_ref(
             cwd=repo_root,
             timeout=timeout,
             git_executable=git_executable,
+            budget=budget,
+            env=env,
         )
+        if code == -4:
+            return "", ""
         if code == 0 and sha.strip():
             return ref, sha.strip()
     return "", ""
@@ -481,6 +475,8 @@ def analyze_branch_cumulative(
     staged_bytes_added: int = 0,
     timeout: float = gitstate.DEFAULT_TIMEOUT_SECONDS,
     git_executable: str = "git",
+    budget: gitstate.ProbeBudget | None = None,
+    env: dict[str, str] | None = None,
 ) -> BranchCumulativeStats:
     """Measure cumulative branch diff against its approved base and detect burst-splitting."""
     if not state.available or state.unborn or not state.head:
@@ -492,6 +488,8 @@ def analyze_branch_cumulative(
         config.base_ref,
         timeout=timeout,
         git_executable=git_executable,
+        budget=budget,
+        env=env,
     )
     if not merge_base:
         return BranchCumulativeStats(available=False, reason="NO_BASE_REF_FOUND")
@@ -502,6 +500,8 @@ def analyze_branch_cumulative(
         cwd=repo_root,
         timeout=timeout,
         git_executable=git_executable,
+        budget=budget,
+        env=env,
     )
     if diff_code != 0:
         return BranchCumulativeStats(
@@ -519,6 +519,8 @@ def analyze_branch_cumulative(
         cwd=repo_root,
         timeout=timeout,
         git_executable=git_executable,
+        budget=budget,
+        env=env,
     )
     affected_files = (
         sorted({p for p in files_out.split("\0") if p}) if files_code == 0 else []
@@ -535,6 +537,8 @@ def analyze_branch_cumulative(
         cwd=repo_root,
         timeout=timeout,
         git_executable=git_executable,
+        budget=budget,
+        env=env,
     )
     commits: list[tuple[str, int, int]] = []  # (sha, timestamp, added_lines)
     if log_code == 0:
@@ -620,6 +624,8 @@ def inspect_shared_git_config(
     config: RiskConfig,
     timeout: float = gitstate.DEFAULT_TIMEOUT_SECONDS,
     git_executable: str = "git",
+    budget: gitstate.ProbeBudget | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[list[RiskFinding], list[str]]:
     """Inspect shared ``common_dir/config`` for placeholder identities and hook tampering."""
     findings: list[RiskFinding] = []
@@ -637,6 +643,8 @@ def inspect_shared_git_config(
             cwd=repo_root,
             timeout=timeout,
             git_executable=git_executable,
+            budget=budget,
+            env=env,
         )
         return out.strip() if code == 0 else ""
 
@@ -702,6 +710,8 @@ def _effective_identity(
     *,
     timeout: float,
     git_executable: str,
+    budget: gitstate.ProbeBudget | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[str, str, str, str]:
     """Return ``(author_name, author_email, committer_name, committer_email)``.
 
@@ -714,6 +724,8 @@ def _effective_identity(
             cwd=repo_root,
             timeout=timeout,
             git_executable=git_executable,
+            budget=budget,
+            env=env,
         )
         return out.strip() if code == 0 else ""
 
@@ -741,6 +753,8 @@ def verify_metadata_only_rebase_amend(
     *,
     timeout: float = gitstate.DEFAULT_TIMEOUT_SECONDS,
     git_executable: str = "git",
+    budget: gitstate.ProbeBudget | None = None,
+    env: dict[str, str] | None = None,
 ) -> RebaseAmendVerification:
     """Verify whether the current state is a legitimate metadata-only signing-rebase amend.
 
@@ -795,7 +809,13 @@ def verify_metadata_only_rebase_amend(
             cwd=repo_root,
             timeout=timeout,
             git_executable=git_executable,
+            budget=budget,
+            env=env,
         )
+        if code == -4:
+            result.checks["no_conflicting_op"] = False
+            result.reason = gitstate.STATE_REASON_BUDGET
+            return result
         if code == 0:
             result.checks["no_conflicting_op"] = False
             result.reason = "CONFLICTING_OPERATION:%s" % marker
@@ -807,6 +827,8 @@ def verify_metadata_only_rebase_amend(
         cwd=repo_root,
         timeout=timeout,
         git_executable=git_executable,
+        budget=budget,
+        env=env,
     )
     if unmerged_code != 0 or unmerged_out.strip():
         result.checks["no_unmerged_conflicts"] = False
@@ -820,6 +842,8 @@ def verify_metadata_only_rebase_amend(
         cwd=repo_root,
         timeout=timeout,
         git_executable=git_executable,
+        budget=budget,
+        env=env,
     )
     if head_tree_code != 0 or not head_tree_out.strip():
         result.checks["tree_unchanged"] = False
@@ -832,6 +856,8 @@ def verify_metadata_only_rebase_amend(
         cwd=repo_root,
         timeout=timeout,
         git_executable=git_executable,
+        budget=budget,
+        env=env,
     )
     if diff_quiet_code != 0:
         result.checks["tree_unchanged"] = False
@@ -854,6 +880,8 @@ def verify_metadata_only_rebase_amend(
         cwd=repo_root,
         timeout=timeout,
         git_executable=git_executable,
+        budget=budget,
+        env=env,
     )
     if anc_code != 0:
         result.checks["parent_chain_valid"] = False
@@ -897,6 +925,8 @@ def verify_metadata_only_rebase_amend(
         cwd=repo_root,
         timeout=timeout,
         git_executable=git_executable,
+        budget=budget,
+        env=env,
     )
     if in_place_code == 0 and orig_commit:
         orig_tree_code, orig_tree_out, _ = _git(
@@ -904,6 +934,8 @@ def verify_metadata_only_rebase_amend(
             cwd=repo_root,
             timeout=timeout,
             git_executable=git_executable,
+            budget=budget,
+            env=env,
         )
         if orig_tree_code != 0 or not orig_tree_out.strip():
             result.checks["orig_tree_match"] = False
@@ -920,7 +952,7 @@ def verify_metadata_only_rebase_amend(
 
     # 5. Effective identity check (prevent signing with placeholder OpenCode <opencode@localhost>)
     a_name, a_email, c_name, c_email = _effective_identity(
-        repo_root, timeout=timeout, git_executable=git_executable
+        repo_root, timeout=timeout, git_executable=git_executable, budget=budget, env=env
     )
     result.effective_author = "%s <%s>" % (a_name, a_email)
     result.effective_committer = "%s <%s>" % (c_name, c_email)
@@ -959,11 +991,14 @@ def evaluate_risk(
     extra_generated_patterns: tuple[str, ...] = (),
     timeout: float = gitstate.DEFAULT_TIMEOUT_SECONDS,
     git_executable: str = "git",
+    budget: gitstate.ProbeBudget | None = None,
 ) -> RiskAssessment:
     """Run full multi-dimensional risk evaluation on staged changes and branch context."""
     cfg = config or RiskConfig()
     findings: list[RiskFinding] = []
     limitations: list[str] = []
+    shared_env = gitstate.build_env()
+    shared_budget = budget or gitstate.ProbeBudget(gitstate.DEFAULT_BUDGET_SECONDS)
 
     # 1. Staged bytes & single-line length anomaly (defeating 1-line JSON compaction)
     staged_bytes, byte_lims = measure_staged_diff_bytes(
@@ -971,8 +1006,20 @@ def evaluate_risk(
         single_line_limit=cfg.max_single_line_bytes,
         timeout=timeout,
         git_executable=git_executable,
+        budget=shared_budget,
+        env=shared_env,
     )
     limitations.extend(byte_lims)
+    if "STAGED_BYTE_DIFF_UNAVAILABLE" in byte_lims:
+        findings.append(
+            RiskFinding(
+                check="staged_bytes",
+                severity=FAIL,
+                risk_points=50,
+                message="staged byte diff unavailable (git diff --cached failed); failing closed",
+                evidence={"reason": "STAGED_BYTE_DIFF_UNAVAILABLE"},
+            )
+        )
 
     if cfg.max_staged_added_bytes > 0 and staged_bytes.added_bytes > cfg.max_staged_added_bytes:
         findings.append(
@@ -1106,6 +1153,8 @@ def evaluate_risk(
         staged_bytes_added=staged_bytes.added_bytes,
         timeout=timeout,
         git_executable=git_executable,
+        budget=shared_budget,
+        env=shared_env,
     )
     if branch_cum.available:
         cum_exceeded_reasons: list[str] = []
@@ -1174,6 +1223,8 @@ def evaluate_risk(
         config=cfg,
         timeout=timeout,
         git_executable=git_executable,
+        budget=shared_budget,
+        env=shared_env,
     )
     findings.extend(cfg_findings)
 
@@ -1184,6 +1235,8 @@ def evaluate_risk(
         cfg,
         timeout=timeout,
         git_executable=git_executable,
+        budget=shared_budget,
+        env=shared_env,
     )
 
     total_score = sum(f.risk_points for f in findings)
