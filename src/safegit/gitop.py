@@ -266,6 +266,22 @@ _SHORT_VALUE_OPTIONS: dict[str, frozenset[str]] = {
     "reset": frozenset(),
 }
 
+# Listed above, but git takes no separate value for them: the letters after
+# them in a cluster (``-tf``) are further options.
+_NO_CLUSTER_VALUE: dict[str, frozenset[str]] = {
+    "checkout": frozenset({"-t", "-c"}),
+    "switch": frozenset({"-t"}),
+}
+
+# Options with an optional value, which git only accepts attached (``-uno``).
+_ATTACHED_VALUE_OPTIONS: dict[str, frozenset[str]] = {
+    "commit": frozenset({"-u", "-S"}),
+}
+
+_SHORT_ALIASES: dict[str, dict[str, str]] = {
+    "restore": {"-S": "--staged", "-W": "--worktree"},
+}
+
 _INLINE_CONFIG_RISK_KEYS: tuple[str, ...] = (
     "core.hookspath",
     "core.sshcommand",
@@ -749,6 +765,9 @@ def _parse_flags(
     tokens: Iterable[str], subcommand: str
 ) -> tuple[frozenset[str], list[str]]:
     short_values = _SHORT_VALUE_OPTIONS.get(subcommand, _SHORT_VALUE_OPTIONS["*"])
+    cluster_values = short_values - _NO_CLUSTER_VALUE.get(subcommand, frozenset())
+    attached_values = _ATTACHED_VALUE_OPTIONS.get(subcommand, frozenset())
+    aliases = _SHORT_ALIASES.get(subcommand, {})
     flags: set[str] = set()
     positionals: list[str] = []
     seen_double_dash = False
@@ -779,8 +798,18 @@ def _parse_flags(
                 flags.add(token)
                 index += 2
                 continue
-            for char in token[1:]:
-                flags.add("-" + char)
+            for offset, char in enumerate(token[1:], start=2):
+                option = "-" + char
+                flags.add(option)
+                if option in aliases:
+                    flags.add(aliases[option])
+                if option in cluster_values:
+                    # The rest of the word is the value, or the next word is.
+                    if offset == len(token):
+                        index += 1
+                    break
+                if option in attached_values:
+                    break
             flags.add(token)
             index += 1
             continue
