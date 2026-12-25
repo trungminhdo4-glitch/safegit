@@ -239,6 +239,7 @@ _LONG_VALUE_OPTIONS = frozenset(
         "--template",
         "--name",
         "--path",
+        "--reason",
     }
 )
 
@@ -258,7 +259,7 @@ _SHORT_VALUE_OPTIONS: dict[str, frozenset[str]] = {
     "clean": frozenset({"-e"}),
     "push": frozenset({"-o"}),
     "config": frozenset({"-f"}),
-    "worktree": frozenset(),
+    "worktree": frozenset({"-b", "-B"}),
     "reset": frozenset(),
 }
 
@@ -814,6 +815,17 @@ def _parse_flags(
     return _resolve_long_option_prefixes(frozenset(flags), subcommand), positionals
 
 
+def _short_option_value(tokens: list[str], letter: str, value_letters: str) -> str | None:
+    """The value of ``-B name``, ``-Bname`` or ``-fB name``."""
+    pattern = re.compile("-[^-%s]*%s(.*)" % (value_letters, letter), re.DOTALL)
+    for index, token in enumerate(tokens):
+        match = pattern.fullmatch(token)
+        if match:
+            following = tokens[index + 1] if index + 1 < len(tokens) else None
+            return match.group(1) or following
+    return None
+
+
 def _is_negative_number(token: str) -> bool:
     return bool(re.match(r"^-[0-9]+$", token))
 
@@ -1037,6 +1049,15 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             )
         elif action == "prune":
             add(RULE_WORKTREE_PRUNE, detail="prunes worktree metadata")
+        elif action == "add" and _flag_present(flags, "-B"):
+            # Moves an existing branch like `git branch -f name [commit]`.
+            add(
+                RULE_BRANCH_DELETE_FORCE,
+                branch_hint=_short_option_value(tokens[1:], "B", "bB"),
+                refspecs=(positionals[2] if len(positionals) > 2 else "HEAD",),
+                detail="worktree add -B resets an existing branch",
+                ambiguity="branch_reset",
+            )
         elif action in ("list", "add", "lock", "unlock", "move", "repair"):
             add(RULE_NON_DESTRUCTIVE, detail="worktree %s" % action)
 
