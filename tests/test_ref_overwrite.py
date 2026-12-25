@@ -82,6 +82,56 @@ class RefOverwriteTests(unittest.TestCase):
             ),
         )
 
+    def test_forced_fetch_into_a_branch_needs_the_owner(self) -> None:
+        self.assert_verdicts(
+            REQUIRE_OWNER,
+            (
+                "git fetch . +main:feature",
+                "git fetch . +refs/heads/main:refs/heads/feature",
+                "git fetch . +main:heads/feature",
+                "git fetch . main:merged +main:feature",
+                "git fetch -f . main:feature",
+                "git fetch . main:feature --force",
+                "git fetch -qf . main:feature",
+                "git fetch --tags --force . main:feature",
+                "git fetch --depth 1 -j 2 origin +main:feature",
+                "git fetch origin +feature:feature",
+                "git fetch origin +main:main",
+                "git fetch origin +refs/heads/*:refs/heads/*",
+                "git fetch origin '+refs/*:refs/*'",
+                "git fetch --prune origin refs/heads/*:refs/heads/*",
+                "git fetch --dry-run --no-dry-run . +main:feature",
+                "git pull . +main:feature",
+                "git pull --force . main:feature",
+            ),
+        )
+
+    def test_ordinary_fetches_stay_allowed(self) -> None:
+        self.assert_verdicts(
+            ALLOW,
+            (
+                "git fetch",
+                "git fetch origin",
+                "git fetch --all --prune",
+                "git fetch --tags",
+                "git fetch origin --tags --prune",
+                "git fetch --force origin",
+                "git fetch -f origin main",
+                "git fetch origin +main",
+                "git fetch origin main:feature",
+                "git fetch origin +refs/heads/*:refs/remotes/origin/*",
+                "git fetch origin +refs/heads/main:refs/remotes/origin/main",
+                "git fetch origin tag v1",
+                "git fetch origin refs/tags/*:refs/tags/*",
+                "git fetch --filter blob:none origin main",
+                "git fetch origin +pull/3/head:pr-3",
+                "git fetch origin +pushed:pushed",
+                "git fetch . +main:merged",
+                "git fetch --dry-run . +main:feature",
+                "git pull origin main",
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

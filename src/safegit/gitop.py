@@ -240,6 +240,14 @@ _LONG_VALUE_OPTIONS = frozenset(
         "--name",
         "--path",
         "--reason",
+        "--jobs",
+        "--deepen",
+        "--filter",
+        "--refmap",
+        "--shallow-since",
+        "--shallow-exclude",
+        "--server-option",
+        "--negotiation-tip",
     }
 )
 
@@ -258,6 +266,8 @@ _SHORT_VALUE_OPTIONS: dict[str, frozenset[str]] = {
     "restore": frozenset({"-s"}),
     "clean": frozenset({"-e"}),
     "push": frozenset({"-o"}),
+    "fetch": frozenset({"-j", "-o"}),
+    "pull": frozenset({"-j", "-o", "-s", "-X"}),
     "config": frozenset({"-f"}),
     "worktree": frozenset({"-b", "-B"}),
     "reset": frozenset(),
@@ -873,6 +883,44 @@ def push_targets(refspecs: tuple[str, ...]) -> list[str]:
     return targets
 
 
+def _overwritten_by_fetch(
+    tokens: list[str], flags: frozenset[str], positionals: list[str]
+) -> list[tuple[str, str]]:
+    """``(branch, base)`` for every local branch a fetch may move backwards.
+
+    ``base`` is the revision whose commits are known to survive. A wildcard
+    destination is returned as ``("", "")``: any local branch may be meant.
+    """
+    if "--dry-run" in flags and not any(t.startswith("--no-d") for t in tokens):
+        return []
+    forced = _flag_present(flags, "-f", "--force")
+    prune = _flag_present(flags, "-p", "--prune")
+    remote = positionals[0] if positionals else ""
+    found: list[tuple[str, str]] = []
+    for refspec in positionals[1:]:
+        source, separator, target = refspec.lstrip("+").partition(":")
+        if not separator or not target:
+            continue
+        plus = refspec.startswith("+")
+        if target.startswith("heads/"):
+            target = "refs/" + target
+        elif not target.startswith(("refs/", "tags/", "remotes/")):
+            target = "refs/heads/" + target
+        if "*" in target:
+            prefix = target.partition("*")[0]
+            if (forced or plus or prune) and (
+                prefix.startswith("refs/heads/") or "refs/heads/".startswith(prefix)
+            ):
+                found.append(("", ""))
+        elif (forced or plus) and target.startswith("refs/heads/"):
+            base = source or "HEAD"
+            if remote != ".":
+                # Same name, other repository: only its tracking ref tells.
+                base = "refs/remotes/%s/%s" % (remote, base.removeprefix("refs/heads/"))
+            found.append((target.removeprefix("refs/heads/"), base))
+    return found
+
+
 def classify_all(invocation: GitInvocation) -> list[GitOp]:
     """Classify one git invocation into every matching operation rule."""
     tokens = list(invocation.tokens)
@@ -949,6 +997,22 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             detail="unrecognised long option: %s"
             % ",".join(sorted(f for f in flags if f.startswith("--")))[:120],
         )
+
+    if subcommand in ("fetch", "pull"):
+        for branch, base in _overwritten_by_fetch(tokens[1:], flags, positionals):
+            if branch:
+                add(
+                    RULE_BRANCH_DELETE_FORCE,
+                    branch_hint=branch,
+                    refspecs=(base,),
+                    detail="forced %s refspec overwrites a local branch" % subcommand,
+                    ambiguity="branch_reset",
+                )
+            else:
+                add(
+                    RULE_REF_WRITE,
+                    detail="%s refspec may overwrite or prune every local branch" % subcommand,
+                )
 
     if subcommand == "reset":
         if _flag_present(flags, "--hard"):

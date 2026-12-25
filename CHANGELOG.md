@@ -17,6 +17,9 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   value: `git push --tags --force` was judged as a push without force.
 * `git worktree add -B <branch>` is judged like `git branch -f`: it was allowed
   although it drops the commits of an existing, unmerged branch.
+* A forced `git fetch`/`git pull` refspec into a local branch (`+main:feature`,
+  `--force . main:feature`) is judged like `git branch -f`; it was allowed as
+  read-only. Refspecs into `refs/remotes/*`, tags and unforced fetches stay allowed.
 * `git restore` and `git checkout <paths>` now check every listed path, relative to
   the directory git runs in. `git restore dirty clean`, `git checkout -- dirty clean`,
   `git checkout HEAD dirty`, `git checkout BRANCH dirty` and `git restore x` from a
