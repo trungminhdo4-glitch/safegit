@@ -188,6 +188,8 @@ _KNOWN_BUT_UNCLASSIFIED = frozenset(
 
 _GIT_PROGRAMS = frozenset({"git", "git.exe", "git-cmd", "git-cmd.exe"})
 
+# Only options whose value may be the next word. ``--tags``, ``--branches`` and
+# ``--remotes`` are not: listing them hid a ``--force`` that followed.
 _LONG_VALUE_OPTIONS = frozenset(
     {
         "--git-dir",
@@ -226,18 +228,12 @@ _LONG_VALUE_OPTIONS = frozenset(
         "--merged",
         "--no-merged",
         "--sort",
-        "--column",
-        "--abbrev",
         "--cleanup",
         "--trailer",
         "--pathspec-from-file",
         "--type",
         "--state",
-        "--branches",
-        "--tags",
-        "--remotes",
         "--glob",
-        "--not",
         "--expire",
         "--expire-unreachable",
         "--template",

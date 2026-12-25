@@ -13,6 +13,8 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   run because of the `n`, and `git commit -mnew` was denied as `--no-verify`.
 * `git restore --staged -W <path>` was allowed as "only unstages" and discarded
   uncommitted edits; `git restore -S <path>` is now treated like `--staged`.
+* A flag after `--tags`, `--branches` or `--remotes` is no longer taken for their
+  value: `git push --tags --force` was judged as a push without force.
 * `git restore` and `git checkout <paths>` now check every listed path, relative to
   the directory git runs in. `git restore dirty clean`, `git checkout -- dirty clean`,
   `git checkout HEAD dirty`, `git checkout BRANCH dirty` and `git restore x` from a

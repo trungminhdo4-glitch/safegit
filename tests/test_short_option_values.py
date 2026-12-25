@@ -20,7 +20,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 from test_engine_state import RepoFixture, git  # noqa: E402
 
-from safegit import engine, policy as policy_module  # noqa: E402
+from safegit import engine, gitop, policy as policy_module, shellparse  # noqa: E402
 from safegit.verdicts import ALLOW, DENY, REQUIRE_OWNER  # noqa: E402
 
 
@@ -89,6 +89,18 @@ class ShortOptionValueTests(unittest.TestCase):
             ),
         )
         self.assert_verdicts(REQUIRE_OWNER, ("git checkout -Bfeature main",))
+
+    def test_flag_after_a_valueless_long_option_counts(self) -> None:
+        self.assert_verdicts(
+            DENY,
+            (
+                "git push --tags --force origin feature",
+                "git push --branches --force origin",
+            ),
+        )
+        parsed = shellparse.parse("git branch --remotes --delete origin/x")
+        op = gitop.classify(gitop.resolve_invocations(parsed)[0])
+        self.assertEqual(op.rule_id, gitop.RULE_BRANCH_DELETE_SAFE)
 
     def test_restore_short_worktree_flag(self) -> None:
         self.assert_verdicts(
