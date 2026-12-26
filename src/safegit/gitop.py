@@ -256,8 +256,8 @@ _SHORT_VALUE_OPTIONS: dict[str, frozenset[str]] = {
     "commit": frozenset({"-m", "-F", "-C", "-c", "-t"}),
     "tag": frozenset({"-m", "-F"}),
     "branch": frozenset({"-u"}),
-    "checkout": frozenset({"-b", "-B", "-t", "-c"}),
-    "switch": frozenset({"-c", "-C", "-t"}),
+    "checkout": frozenset({"-b", "-B"}),
+    "switch": frozenset({"-c", "-C"}),
     "rebase": frozenset({"-X", "-x"}),
     "merge": frozenset({"-m", "-X", "-s"}),
     "log": frozenset({"-n"}),
@@ -271,13 +271,6 @@ _SHORT_VALUE_OPTIONS: dict[str, frozenset[str]] = {
     "config": frozenset({"-f"}),
     "worktree": frozenset({"-b", "-B"}),
     "reset": frozenset(),
-}
-
-# Listed above, but git takes no separate value for them: the letters after
-# them in a cluster (``-tf``) are further options.
-_NO_CLUSTER_VALUE: dict[str, frozenset[str]] = {
-    "checkout": frozenset({"-t", "-c"}),
-    "switch": frozenset({"-t"}),
 }
 
 # Options with an optional value, which git only accepts attached (``-uno``).
@@ -534,7 +527,7 @@ _ABBREVIATED_LONG_OPTIONS: dict[str, frozenset[str]] = {
     "fetch": frozenset(
         "--force --dry-run --prune --prune-tags --tags --depth --deepen --filter --jobs"
         " --refmap --shallow-since --shallow-exclude --server-option --negotiation-tip"
-        " --upload-pack".split()
+        " --upload-pack --update-head-ok".split()
     ),
     "merge": frozenset(
         "--abort --continue --quit --quiet --message --file --cleanup --strategy"
@@ -858,7 +851,6 @@ def _parse_flags(
     tokens: Iterable[str], subcommand: str
 ) -> tuple[frozenset[str], list[str]]:
     short_values = _SHORT_VALUE_OPTIONS.get(subcommand, _SHORT_VALUE_OPTIONS["*"])
-    cluster_values = short_values - _NO_CLUSTER_VALUE.get(subcommand, frozenset())
     attached_values = _ATTACHED_VALUE_OPTIONS.get(subcommand, frozenset())
     aliases = _SHORT_ALIASES.get(subcommand, {})
     flags: set[str] = set()
@@ -896,7 +888,7 @@ def _parse_flags(
                 flags.add(option)
                 if option in aliases:
                     flags.add(aliases[option])
-                if option in cluster_values:
+                if option in short_values:
                     # The rest of the word is the value, or the next word is.
                     if offset == len(token):
                         index += 1
@@ -912,14 +904,22 @@ def _parse_flags(
 
 
 def _short_option_value(tokens: list[str], letter: str, value_letters: str) -> str | None:
-    """The value of ``-B name``, ``-Bname`` or ``-fB name``."""
-    pattern = re.compile("-[^-%s]*%s(.*)" % (value_letters, letter), re.DOTALL)
-    for index, token in enumerate(tokens):
+    """The value of ``-B name``, ``-Bname`` or ``-fB name``; the last one counts."""
+    pattern = re.compile("-[^-%s]*([%s])(.*)" % (value_letters, value_letters), re.DOTALL)
+    found = None
+    index = 0
+    while index < len(tokens) and tokens[index] != "--":
+        token = tokens[index]
+        index += 1
         match = pattern.fullmatch(token)
-        if match:
-            following = tokens[index + 1] if index + 1 < len(tokens) else None
-            return match.group(1) or following
-    return None
+        value = match.group(2) if match else ""
+        if (match and not value) or token in _LONG_VALUE_OPTIONS:
+            # The next word is a value, whatever it looks like.
+            value = tokens[index] if index < len(tokens) else ""
+            index += 1
+        if match and match.group(1) == letter:
+            found = value or None
+    return found
 
 
 def _is_negative_number(token: str) -> bool:
@@ -970,11 +970,11 @@ def push_targets(refspecs: tuple[str, ...]) -> list[str]:
 
 
 def _overwritten_by_fetch(
-    tokens: list[str], flags: frozenset[str], positionals: list[str]
+    subcommand: str, tokens: list[str], flags: frozenset[str], positionals: list[str]
 ) -> list[tuple[str, str]]:
     """``(branch, base)`` for every local branch a fetch may move backwards.
 
-    ``base`` is the revision whose commits are known to survive. A wildcard
+    ``base`` is the revision whose commits are known to survive, "" if none. A wildcard
     destination is returned as ``("", "")``: any local branch may be meant.
     """
     if "--dry-run" in flags and not any(t.startswith("--no-d") for t in tokens):
@@ -1004,8 +1004,11 @@ def _overwritten_by_fetch(
         elif (forced or plus) and target.startswith("refs/heads/"):
             base = source or "HEAD"
             if remote != ".":
-                # Same name, other repository: only its tracking ref tells.
-                base = "refs/remotes/%s/%s" % (remote, base.removeprefix("refs/heads/"))
+                # What the other repository sends is unknown, and the fetch moves
+                # the tracking ref too: only HEAD is known to survive.
+                base = "HEAD"
+            if subcommand == "pull" or _flag_present(flags, "-u", "--update-head-ok"):
+                base = ""  # may move the checked-out branch, HEAD with it
             found.append((target.removeprefix("refs/heads/"), base))
     return found
 
@@ -1088,7 +1091,9 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
         )
 
     if subcommand in ("fetch", "pull"):
-        for branch, base in _overwritten_by_fetch(tokens[1:], flags, positionals):
+        for branch, base in _overwritten_by_fetch(
+            subcommand, tokens[1:], flags, positionals
+        ):
             if branch:
                 add(
                     RULE_BRANCH_DELETE_FORCE,
