@@ -18,7 +18,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 from test_engine_state import RepoFixture, git  # noqa: E402
 
 from safegit import engine, policy as policy_module  # noqa: E402
-from safegit.verdicts import ALLOW, REQUIRE_OWNER  # noqa: E402
+from safegit.verdicts import ALLOW, DENY, REQUIRE_OWNER  # noqa: E402
 
 
 class RefOverwriteTests(unittest.TestCase):
@@ -66,6 +66,8 @@ class RefOverwriteTests(unittest.TestCase):
                 "git worktree add -fB feature ../wt main",
                 "git worktree add ../wt main -B feature",
                 "git worktree add --lock --reason why -B feature ../wt main",
+                "git worktree add -B merged -B feature ../wt main",
+                "git worktree add --lock --reason -Bmerged -B feature ../wt main",
             ),
         )
 
@@ -79,6 +81,7 @@ class RefOverwriteTests(unittest.TestCase):
                 "git worktree add -B fresh ../wt main",
                 "git worktree add -B merged ../wt main",
                 "git worktree add -B feature ../wt feature",
+                "git worktree add -B feature -B merged ../wt main",
             ),
         )
 
@@ -96,6 +99,13 @@ class RefOverwriteTests(unittest.TestCase):
                 "git fetch --tags --force . main:feature",
                 "git fetch --depth 1 -j 2 origin +main:feature",
                 "git fetch origin +feature:feature",
+                # The fetch moves origin/pushed as well, so that ref proves nothing.
+                "git fetch origin +pushed:pushed",
+                # These may move the checked-out branch, HEAD included.
+                "git fetch -u origin +merged:merged",
+                "git fetch --update-head-ok origin +merged:merged",
+                "git fetch --update-head origin +merged:merged",
+                "git pull origin +merged:merged",
                 "git fetch origin +main:main",
                 "git fetch origin +refs/heads/*:refs/heads/*",
                 "git fetch origin '+refs/*:refs/*'",
@@ -131,7 +141,7 @@ class RefOverwriteTests(unittest.TestCase):
                 "git fetch origin refs/tags/*:refs/tags/*",
                 "git fetch --filter blob:none origin main",
                 "git fetch origin +pull/3/head:pr-3",
-                "git fetch origin +pushed:pushed",
+                "git fetch origin +merged:merged",
                 "git fetch . +main:merged",
                 "git fetch --dry-run . +main:feature",
                 "git pull origin main",
@@ -139,6 +149,31 @@ class RefOverwriteTests(unittest.TestCase):
                 "git fetch origin --refmap=+refs/heads/*:refs/remotes/origin/* main",
                 "git fetch . --refmap=refs/heads/main:refs/heads/feature main",
                 "git fetch . --refmap=+refs/heads/main:refs/heads/merged main",
+            ),
+        )
+
+
+    def test_track_does_not_hide_force(self) -> None:
+        self.repo.write("a.txt", "edited\n")
+        self.assert_verdicts(
+            DENY,
+            (
+                "git checkout -f -t origin/pushed",
+                "git checkout -t -f origin/pushed",
+                "git switch -t -f origin/pushed",
+                "git switch -t --discard-changes origin/pushed",
+            ),
+        )
+
+    def test_track_without_force_stays_allowed(self) -> None:
+        self.assert_verdicts(
+            ALLOW,
+            (
+                "git checkout -t origin/pushed",
+                "git checkout -b fresh -t origin/pushed",
+                "git checkout -tb fresh origin/pushed",
+                "git switch -t origin/pushed",
+                "git switch -c fresh -t origin/pushed",
             ),
         )
 

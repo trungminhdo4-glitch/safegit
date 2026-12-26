@@ -20,6 +20,10 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 * A forced `git fetch`/`git pull` refspec into a local branch (`+main:feature`,
   `--force . main:feature`, also as a `--refmap` value) is judged like `git branch -f`; it was allowed as
   read-only. Refspecs into `refs/remotes/*`, tags and unforced fetches stay allowed.
+  A tracking ref does not prove that the commits survive: the same fetch moves it.
+* Of several `-B` options, `git worktree add` is judged by the last one, as git does.
+* `-t` no longer swallows the option after it: `git switch -t -f origin/x` was
+  allowed although it discards local edits, and `git switch -t origin/x` was denied.
 * Abbreviated long options are spelled out before anything is judged.
   `git commit --ame`, `git merge --abor` and `git pull --reb` were judged without
   the option, and `git clean -fd --excl --dry-run` passed as a dry run. An
