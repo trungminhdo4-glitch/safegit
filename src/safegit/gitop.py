@@ -983,7 +983,10 @@ def _overwritten_by_fetch(
     prune = _flag_present(flags, "-p", "--prune")
     remote = positionals[0] if positionals else ""
     found: list[tuple[str, str]] = []
-    for refspec in positionals[1:]:
+    # A --refmap value says where refs named without a destination are stored.
+    refmaps = [t.partition("=")[2] for t in tokens if t.startswith("--refmap=")]
+    refmaps += [value for t, value in zip(tokens, tokens[1:]) if t == "--refmap"]
+    for refspec in positionals[1:] + refmaps:
         source, separator, target = refspec.lstrip("+").partition(":")
         if not separator or not target:
             continue

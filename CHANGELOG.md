@@ -18,7 +18,7 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 * `git worktree add -B <branch>` is judged like `git branch -f`: it was allowed
   although it drops the commits of an existing, unmerged branch.
 * A forced `git fetch`/`git pull` refspec into a local branch (`+main:feature`,
-  `--force . main:feature`) is judged like `git branch -f`; it was allowed as
+  `--force . main:feature`, also as a `--refmap` value) is judged like `git branch -f`; it was allowed as
   read-only. Refspecs into `refs/remotes/*`, tags and unforced fetches stay allowed.
 * Abbreviated long options are spelled out before anything is judged.
   `git commit --ame`, `git merge --abor` and `git pull --reb` were judged without

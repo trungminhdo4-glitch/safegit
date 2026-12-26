@@ -103,6 +103,12 @@ class RefOverwriteTests(unittest.TestCase):
                 "git fetch --dry-run --no-dry-run . +main:feature",
                 "git pull . +main:feature",
                 "git pull --force . main:feature",
+                "git fetch . --refmap=+refs/heads/main:refs/heads/feature main",
+                "git fetch . --refmap +refs/heads/main:refs/heads/feature main",
+                "git fetch --refma=+refs/heads/main:refs/heads/feature . main",
+                "git fetch -f . --refmap=refs/heads/main:refs/heads/feature main",
+                "git fetch origin --refmap=+refs/heads/*:refs/heads/* main",
+                "git pull . --refmap=+refs/heads/main:refs/heads/feature main",
             ),
         )
 
@@ -129,6 +135,10 @@ class RefOverwriteTests(unittest.TestCase):
                 "git fetch . +main:merged",
                 "git fetch --dry-run . +main:feature",
                 "git pull origin main",
+                "git fetch origin --refmap= main",
+                "git fetch origin --refmap=+refs/heads/*:refs/remotes/origin/* main",
+                "git fetch . --refmap=refs/heads/main:refs/heads/feature main",
+                "git fetch . --refmap=+refs/heads/main:refs/heads/merged main",
             ),
         )
 
