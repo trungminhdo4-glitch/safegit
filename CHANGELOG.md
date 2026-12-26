@@ -20,6 +20,10 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 * A forced `git fetch`/`git pull` refspec into a local branch (`+main:feature`,
   `--force . main:feature`) is judged like `git branch -f`; it was allowed as
   read-only. Refspecs into `refs/remotes/*`, tags and unforced fetches stay allowed.
+* Abbreviated long options are spelled out before anything is judged.
+  `git commit --ame`, `git merge --abor` and `git pull --reb` were judged without
+  the option, and `git clean -fd --excl --dry-run` passed as a dry run. An
+  ambiguous prefix takes the most dangerous reading.
 * `git restore` and `git checkout <paths>` now check every listed path, relative to
   the directory git runs in. `git restore dirty clean`, `git checkout -- dirty clean`,
   `git checkout HEAD dirty`, `git checkout BRANCH dirty` and `git restore x` from a

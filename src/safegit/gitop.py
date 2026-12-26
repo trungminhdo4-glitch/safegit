@@ -513,6 +513,45 @@ _KNOWN_LONG_OPTIONS: dict[str, frozenset[str]] = {
     ),
 }
 
+# More options that shape a verdict or take a value. Unlike the table above this
+# one does not make other options "unknown"; it only serves abbreviations. Every
+# entry must be a real option: a prefix that is unique in git is then never
+# expanded to something else.
+_ABBREVIATED_LONG_OPTIONS: dict[str, frozenset[str]] = {
+    "add": frozenset(
+        "--all --update --force --dry-run --refresh --pathspec-from-file --chmod".split()
+    ),
+    "clean": frozenset({"--interactive"}),
+    "commit": frozenset(
+        "--amend --all --include --only --interactive --patch --no-verify --no-gpg-sign"
+        " --message --file --author --date --cleanup --trailer --template --fixup --squash"
+        " --reuse-message --reedit-message --pathspec-from-file --dry-run".split()
+    ),
+    "config": frozenset(
+        "--unset --unset-all --add --replace-all --edit --rename-section --remove-section"
+        " --get --get-all --get-regexp --file --type".split()
+    ),
+    "fetch": frozenset(
+        "--force --dry-run --prune --prune-tags --tags --depth --deepen --filter --jobs"
+        " --refmap --shallow-since --shallow-exclude --server-option --negotiation-tip"
+        " --upload-pack".split()
+    ),
+    "merge": frozenset(
+        "--abort --continue --quit --quiet --message --file --cleanup --strategy"
+        " --strategy-option --no-verify".split()
+    ),
+    "pull": frozenset(
+        "--rebase --force --dry-run --prune --tags --depth --deepen --jobs --strategy"
+        " --strategy-option --cleanup --refmap --shallow-since --shallow-exclude"
+        " --server-option --negotiation-tip --upload-pack".split()
+    ),
+    "push": frozenset({"--branches", "--receive-pack"}),
+    "rebase": frozenset(
+        "--continue --abort --skip --quit --quiet --edit-todo --onto --strategy"
+        " --strategy-option --no-verify".split()
+    ),
+}
+
 _CONFIG_SENSITIVE_SUBCOMMANDS: frozenset[str] = frozenset(
     {
         "add",
@@ -576,6 +615,53 @@ def _resolve_long_option_prefixes(
             elif not candidates and not dangerous:
                 resolved.add(_UNKNOWN_LONG_MARKER)
     return frozenset(resolved)
+
+
+# Which reading of an ambiguous abbreviation is assumed, worst first.
+_AMBIGUOUS_ORDER = _DANGEROUS_LONG_OPTIONS + (
+    "--amend",
+    "--abort",
+    "--rebase",
+    "--unset",
+    "--replace-all",
+)
+
+
+def _expand_long_options(tokens: list[str]) -> list[str]:
+    """Spell out abbreviated long options, as git does before it acts on them.
+
+    An ambiguous prefix is an error in git; should some version accept it, the
+    most dangerous candidate is assumed, never a dry run.
+    """
+    subcommand = tokens[0]
+    options = _KNOWN_LONG_OPTIONS.get(subcommand, frozenset()) | _ABBREVIATED_LONG_OPTIONS.get(
+        subcommand, frozenset()
+    )
+    short_values = _SHORT_VALUE_OPTIONS.get(subcommand, frozenset())
+    result = [subcommand]
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if token == "--":
+            return result + [token] + tokens[index:]
+        takes_value = token in short_values
+        if token.startswith("--"):
+            name, separator, value = token.partition("=")
+            if name not in options:
+                candidates = [option for option in options if option.startswith(name)]
+                dangerous = [o for o in _AMBIGUOUS_ORDER if o in candidates]
+                if len(candidates) == 1:
+                    name = candidates[0]
+                elif dangerous:
+                    name = dangerous[0]
+                token = name + separator + value
+            takes_value = not separator and name in _LONG_VALUE_OPTIONS
+        result.append(token)
+        if takes_value and index < len(tokens):
+            result.append(tokens[index])
+            index += 1
+    return result
 
 
 @dataclasses.dataclass(frozen=True)
@@ -714,7 +800,7 @@ def resolve_invocations(parsed: shellparse.ParseResult) -> list[GitInvocation]:
         dynamic = list(command.dynamic) or [False] * len(command.argv)
         invocations.append(
             GitInvocation(
-                tokens=tuple(rest),
+                tokens=tuple(_expand_long_options(rest)),
                 cwd_hint=extra["cwd"],  # type: ignore[arg-type]
                 git_dir_hint=extra["git_dir"],  # type: ignore[arg-type]
                 work_tree_hint=extra["work_tree"],  # type: ignore[arg-type]
