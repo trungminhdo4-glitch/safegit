@@ -188,6 +188,8 @@ _KNOWN_BUT_UNCLASSIFIED = frozenset(
 
 _GIT_PROGRAMS = frozenset({"git", "git.exe", "git-cmd", "git-cmd.exe"})
 
+# Only options whose value may be the next word. ``--tags``, ``--branches`` and
+# ``--remotes`` are not: listing them hid a ``--force`` that followed.
 _LONG_VALUE_OPTIONS = frozenset(
     {
         "--git-dir",
@@ -226,23 +228,26 @@ _LONG_VALUE_OPTIONS = frozenset(
         "--merged",
         "--no-merged",
         "--sort",
-        "--column",
-        "--abbrev",
         "--cleanup",
         "--trailer",
         "--pathspec-from-file",
         "--type",
         "--state",
-        "--branches",
-        "--tags",
-        "--remotes",
         "--glob",
-        "--not",
         "--expire",
         "--expire-unreachable",
         "--template",
         "--name",
         "--path",
+        "--reason",
+        "--jobs",
+        "--deepen",
+        "--filter",
+        "--refmap",
+        "--shallow-since",
+        "--shallow-exclude",
+        "--server-option",
+        "--negotiation-tip",
     }
 )
 
@@ -261,9 +266,27 @@ _SHORT_VALUE_OPTIONS: dict[str, frozenset[str]] = {
     "restore": frozenset({"-s"}),
     "clean": frozenset({"-e"}),
     "push": frozenset({"-o"}),
+    "fetch": frozenset({"-j", "-o"}),
+    "pull": frozenset({"-j", "-o", "-s", "-X"}),
     "config": frozenset({"-f"}),
-    "worktree": frozenset(),
+    "worktree": frozenset({"-b", "-B"}),
     "reset": frozenset(),
+}
+
+# Listed above, but git takes no separate value for them: the letters after
+# them in a cluster (``-tf``) are further options.
+_NO_CLUSTER_VALUE: dict[str, frozenset[str]] = {
+    "checkout": frozenset({"-t", "-c"}),
+    "switch": frozenset({"-t"}),
+}
+
+# Options with an optional value, which git only accepts attached (``-uno``).
+_ATTACHED_VALUE_OPTIONS: dict[str, frozenset[str]] = {
+    "commit": frozenset({"-u", "-S"}),
+}
+
+_SHORT_ALIASES: dict[str, dict[str, str]] = {
+    "restore": {"-S": "--staged", "-W": "--worktree"},
 }
 
 _INLINE_CONFIG_RISK_KEYS: tuple[str, ...] = (
@@ -490,6 +513,45 @@ _KNOWN_LONG_OPTIONS: dict[str, frozenset[str]] = {
     ),
 }
 
+# More options that shape a verdict or take a value. Unlike the table above this
+# one does not make other options "unknown"; it only serves abbreviations. Every
+# entry must be a real option: a prefix that is unique in git is then never
+# expanded to something else.
+_ABBREVIATED_LONG_OPTIONS: dict[str, frozenset[str]] = {
+    "add": frozenset(
+        "--all --update --force --dry-run --refresh --pathspec-from-file --chmod".split()
+    ),
+    "clean": frozenset({"--interactive"}),
+    "commit": frozenset(
+        "--amend --all --include --only --interactive --patch --no-verify --no-gpg-sign"
+        " --message --file --author --date --cleanup --trailer --template --fixup --squash"
+        " --reuse-message --reedit-message --pathspec-from-file --dry-run".split()
+    ),
+    "config": frozenset(
+        "--unset --unset-all --add --replace-all --edit --rename-section --remove-section"
+        " --get --get-all --get-regexp --file --type".split()
+    ),
+    "fetch": frozenset(
+        "--force --dry-run --prune --prune-tags --tags --depth --deepen --filter --jobs"
+        " --refmap --shallow-since --shallow-exclude --server-option --negotiation-tip"
+        " --upload-pack".split()
+    ),
+    "merge": frozenset(
+        "--abort --continue --quit --quiet --message --file --cleanup --strategy"
+        " --strategy-option --no-verify".split()
+    ),
+    "pull": frozenset(
+        "--rebase --force --dry-run --prune --tags --depth --deepen --jobs --strategy"
+        " --strategy-option --cleanup --refmap --shallow-since --shallow-exclude"
+        " --server-option --negotiation-tip --upload-pack".split()
+    ),
+    "push": frozenset({"--branches", "--receive-pack"}),
+    "rebase": frozenset(
+        "--continue --abort --skip --quit --quiet --edit-todo --onto --strategy"
+        " --strategy-option --no-verify".split()
+    ),
+}
+
 _CONFIG_SENSITIVE_SUBCOMMANDS: frozenset[str] = frozenset(
     {
         "add",
@@ -553,6 +615,53 @@ def _resolve_long_option_prefixes(
             elif not candidates and not dangerous:
                 resolved.add(_UNKNOWN_LONG_MARKER)
     return frozenset(resolved)
+
+
+# Which reading of an ambiguous abbreviation is assumed, worst first.
+_AMBIGUOUS_ORDER = _DANGEROUS_LONG_OPTIONS + (
+    "--amend",
+    "--abort",
+    "--rebase",
+    "--unset",
+    "--replace-all",
+)
+
+
+def _expand_long_options(tokens: list[str]) -> list[str]:
+    """Spell out abbreviated long options, as git does before it acts on them.
+
+    An ambiguous prefix is an error in git; should some version accept it, the
+    most dangerous candidate is assumed, never a dry run.
+    """
+    subcommand = tokens[0]
+    options = _KNOWN_LONG_OPTIONS.get(subcommand, frozenset()) | _ABBREVIATED_LONG_OPTIONS.get(
+        subcommand, frozenset()
+    )
+    short_values = _SHORT_VALUE_OPTIONS.get(subcommand, frozenset())
+    result = [subcommand]
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if token == "--":
+            return result + [token] + tokens[index:]
+        takes_value = token in short_values
+        if token.startswith("--"):
+            name, separator, value = token.partition("=")
+            if name not in options:
+                candidates = [option for option in options if option.startswith(name)]
+                dangerous = [o for o in _AMBIGUOUS_ORDER if o in candidates]
+                if len(candidates) == 1:
+                    name = candidates[0]
+                elif dangerous:
+                    name = dangerous[0]
+                token = name + separator + value
+            takes_value = not separator and name in _LONG_VALUE_OPTIONS
+        result.append(token)
+        if takes_value and index < len(tokens):
+            result.append(tokens[index])
+            index += 1
+    return result
 
 
 @dataclasses.dataclass(frozen=True)
@@ -691,7 +800,7 @@ def resolve_invocations(parsed: shellparse.ParseResult) -> list[GitInvocation]:
         dynamic = list(command.dynamic) or [False] * len(command.argv)
         invocations.append(
             GitInvocation(
-                tokens=tuple(rest),
+                tokens=tuple(_expand_long_options(rest)),
                 cwd_hint=extra["cwd"],  # type: ignore[arg-type]
                 git_dir_hint=extra["git_dir"],  # type: ignore[arg-type]
                 work_tree_hint=extra["work_tree"],  # type: ignore[arg-type]
@@ -749,6 +858,9 @@ def _parse_flags(
     tokens: Iterable[str], subcommand: str
 ) -> tuple[frozenset[str], list[str]]:
     short_values = _SHORT_VALUE_OPTIONS.get(subcommand, _SHORT_VALUE_OPTIONS["*"])
+    cluster_values = short_values - _NO_CLUSTER_VALUE.get(subcommand, frozenset())
+    attached_values = _ATTACHED_VALUE_OPTIONS.get(subcommand, frozenset())
+    aliases = _SHORT_ALIASES.get(subcommand, {})
     flags: set[str] = set()
     positionals: list[str] = []
     seen_double_dash = False
@@ -779,14 +891,35 @@ def _parse_flags(
                 flags.add(token)
                 index += 2
                 continue
-            for char in token[1:]:
-                flags.add("-" + char)
+            for offset, char in enumerate(token[1:], start=2):
+                option = "-" + char
+                flags.add(option)
+                if option in aliases:
+                    flags.add(aliases[option])
+                if option in cluster_values:
+                    # The rest of the word is the value, or the next word is.
+                    if offset == len(token):
+                        index += 1
+                    break
+                if option in attached_values:
+                    break
             flags.add(token)
             index += 1
             continue
         positionals.append(token)
         index += 1
     return _resolve_long_option_prefixes(frozenset(flags), subcommand), positionals
+
+
+def _short_option_value(tokens: list[str], letter: str, value_letters: str) -> str | None:
+    """The value of ``-B name``, ``-Bname`` or ``-fB name``."""
+    pattern = re.compile("-[^-%s]*%s(.*)" % (value_letters, letter), re.DOTALL)
+    for index, token in enumerate(tokens):
+        match = pattern.fullmatch(token)
+        if match:
+            following = tokens[index + 1] if index + 1 < len(tokens) else None
+            return match.group(1) or following
+    return None
 
 
 def _is_negative_number(token: str) -> bool:
@@ -834,6 +967,47 @@ def push_targets(refspecs: tuple[str, ...]) -> list[str]:
         if candidate and candidate not in targets:
             targets.append(candidate)
     return targets
+
+
+def _overwritten_by_fetch(
+    tokens: list[str], flags: frozenset[str], positionals: list[str]
+) -> list[tuple[str, str]]:
+    """``(branch, base)`` for every local branch a fetch may move backwards.
+
+    ``base`` is the revision whose commits are known to survive. A wildcard
+    destination is returned as ``("", "")``: any local branch may be meant.
+    """
+    if "--dry-run" in flags and not any(t.startswith("--no-d") for t in tokens):
+        return []
+    forced = _flag_present(flags, "-f", "--force")
+    prune = _flag_present(flags, "-p", "--prune")
+    remote = positionals[0] if positionals else ""
+    found: list[tuple[str, str]] = []
+    # A --refmap value says where refs named without a destination are stored.
+    refmaps = [t.partition("=")[2] for t in tokens if t.startswith("--refmap=")]
+    refmaps += [value for t, value in zip(tokens, tokens[1:]) if t == "--refmap"]
+    for refspec in positionals[1:] + refmaps:
+        source, separator, target = refspec.lstrip("+").partition(":")
+        if not separator or not target:
+            continue
+        plus = refspec.startswith("+")
+        if target.startswith("heads/"):
+            target = "refs/" + target
+        elif not target.startswith(("refs/", "tags/", "remotes/")):
+            target = "refs/heads/" + target
+        if "*" in target:
+            prefix = target.partition("*")[0]
+            if (forced or plus or prune) and (
+                prefix.startswith("refs/heads/") or "refs/heads/".startswith(prefix)
+            ):
+                found.append(("", ""))
+        elif (forced or plus) and target.startswith("refs/heads/"):
+            base = source or "HEAD"
+            if remote != ".":
+                # Same name, other repository: only its tracking ref tells.
+                base = "refs/remotes/%s/%s" % (remote, base.removeprefix("refs/heads/"))
+            found.append((target.removeprefix("refs/heads/"), base))
+    return found
 
 
 def classify_all(invocation: GitInvocation) -> list[GitOp]:
@@ -912,6 +1086,22 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             detail="unrecognised long option: %s"
             % ",".join(sorted(f for f in flags if f.startswith("--")))[:120],
         )
+
+    if subcommand in ("fetch", "pull"):
+        for branch, base in _overwritten_by_fetch(tokens[1:], flags, positionals):
+            if branch:
+                add(
+                    RULE_BRANCH_DELETE_FORCE,
+                    branch_hint=branch,
+                    refspecs=(base,),
+                    detail="forced %s refspec overwrites a local branch" % subcommand,
+                    ambiguity="branch_reset",
+                )
+            else:
+                add(
+                    RULE_REF_WRITE,
+                    detail="%s refspec may overwrite or prune every local branch" % subcommand,
+                )
 
     if subcommand == "reset":
         if _flag_present(flags, "--hard"):
@@ -1012,6 +1202,15 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             )
         elif action == "prune":
             add(RULE_WORKTREE_PRUNE, detail="prunes worktree metadata")
+        elif action == "add" and _flag_present(flags, "-B"):
+            # Moves an existing branch like `git branch -f name [commit]`.
+            add(
+                RULE_BRANCH_DELETE_FORCE,
+                branch_hint=_short_option_value(tokens[1:], "B", "bB"),
+                refspecs=(positionals[2] if len(positionals) > 2 else "HEAD",),
+                detail="worktree add -B resets an existing branch",
+                ambiguity="branch_reset",
+            )
         elif action in ("list", "add", "lock", "unlock", "move", "repair"):
             add(RULE_NON_DESTRUCTIVE, detail="worktree %s" % action)
 
