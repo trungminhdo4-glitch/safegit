@@ -168,6 +168,10 @@ class FetchStdinTests(unittest.TestCase):
             "git fetch --st origin",
             "git fetch --stdin --force .",
             "git fetch --dry-run --no-dry-run --stdin .",
+            "git fetch --no-stdin --stdin .",
+            "git fetch --no-st --stdin origin",
+            "git fetch --no-stdin --stdi .",
+            "git fetch --stdin --refmap --no-stdin origin",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.decide(command, "default").verdict, REQUIRE_OWNER)
@@ -175,6 +179,7 @@ class FetchStdinTests(unittest.TestCase):
 
     def test_fetch_stdin_dry_run_and_negated_stdin_behave_accurately(self) -> None:
         self.assertEqual(self.decide("git fetch --dry-run --stdin .").verdict, ALLOW)
+        self.assertEqual(self.decide("git fetch --stdin --no-stdin origin").verdict, ALLOW)
         self.assertEqual(self.decide("git fetch --stdin --no-stdin .").verdict, ALLOW)
         # Even when --stdin is negated, explicit forced refspecs are still judged.
         self.assertEqual(

@@ -998,6 +998,24 @@ def _is_dry_run(
     return not any(t.startswith("--no-d") for t in _before_double_dash(tokens))
 
 
+def _stdin_active(tokens: list[str]) -> bool:
+    """Return True when ``--stdin`` is active (last-flag-wins before ``--``)."""
+    active = False
+    before = _before_double_dash(tokens)
+    short_values = _SHORT_VALUE_OPTIONS.get("fetch", frozenset())
+    index = 0
+    while index < len(before):
+        token = before[index]
+        index += 1
+        if token == "--stdin":
+            active = True
+        elif token.startswith("--no-st") and "=" not in token:
+            active = False
+        elif token in _LONG_VALUE_OPTIONS or token in short_values:
+            index += 1
+    return active
+
+
 def _overwritten_by_fetch(
     subcommand: str, tokens: list[str], flags: frozenset[str], positionals: list[str]
 ) -> list[tuple[str, str]]:
@@ -1008,9 +1026,7 @@ def _overwritten_by_fetch(
     """
     if _is_dry_run(tokens, flags, allow_short=False):
         return []
-    if "--stdin" in flags and not any(
-        t.startswith("--no-st") for t in _before_double_dash(tokens)
-    ):
+    if _stdin_active(tokens):
         return [("", "")]
     forced = _flag_present(flags, "-f", "--force")
     prune = _flag_present(flags, "-p", "--prune")
