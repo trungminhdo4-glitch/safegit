@@ -14,6 +14,7 @@ restrictive verdict.
 from __future__ import annotations
 
 import dataclasses
+import os
 import re
 from collections.abc import Iterable
 
@@ -527,7 +528,7 @@ _ABBREVIATED_LONG_OPTIONS: dict[str, frozenset[str]] = {
     "fetch": frozenset(
         "--force --dry-run --prune --prune-tags --tags --depth --deepen --filter --jobs"
         " --refmap --shallow-since --shallow-exclude --server-option --negotiation-tip"
-        " --upload-pack --update-head-ok".split()
+        " --upload-pack --update-head-ok --stdin".split()
     ),
     "merge": frozenset(
         "--abort --continue --quit --quiet --message --file --cleanup --strategy"
@@ -675,6 +676,8 @@ class GitInvocation:
     cwd_is_dynamic: bool = False
     # Directory changes before the command (shellscope.Step).
     steps: tuple[tuple[str, str], ...] = ()
+    # Non-empty -C arguments in order; git applies them cumulatively.
+    cwd_parts: tuple[str, ...] = ()
 
     @property
     def argv(self) -> tuple[str, ...]:
@@ -712,8 +715,12 @@ def is_git_program(token: str) -> bool:
 
 
 def _split_global_options(tokens: list[str]) -> tuple[list[str], dict[str, object]]:
+    cwd_parts: list[str] = []
+    cwd_indices: list[int] = []
     extra: dict[str, object] = {
         "cwd": None,
+        "cwd_parts": cwd_parts,
+        "cwd_indices": cwd_indices,
         "git_dir": None,
         "work_tree": None,
         "config": [],
@@ -722,11 +729,14 @@ def _split_global_options(tokens: list[str]) -> tuple[list[str], dict[str, objec
     while index < len(tokens):
         token = tokens[index]
         if token == "-C" and index + 1 < len(tokens):
-            extra["cwd"] = tokens[index + 1]
+            if tokens[index + 1]:
+                cwd_parts.append(tokens[index + 1])
+                cwd_indices.append(index + 1)
             index += 2
             continue
         if token.startswith("-C") and len(token) > 2:
-            extra["cwd"] = token[2:]
+            cwd_parts.append(token[2:])
+            cwd_indices.append(index)
             index += 1
             continue
         if token == "--git-dir" and index + 1 < len(tokens):
@@ -779,6 +789,11 @@ def _split_global_options(tokens: list[str]) -> tuple[list[str], dict[str, objec
             index += 1
             continue
         break
+    if cwd_parts:
+        joined = cwd_parts[0]
+        for part in cwd_parts[1:]:
+            joined = os.path.join(joined, part)
+        extra["cwd"] = joined
     return tokens[index:], extra
 
 
@@ -791,6 +806,7 @@ def resolve_invocations(parsed: shellparse.ParseResult) -> list[GitInvocation]:
         if not rest:
             continue
         dynamic = list(command.dynamic) or [False] * len(command.argv)
+        cwd_indices: list[int] = extra["cwd_indices"]  # type: ignore[assignment]
         invocations.append(
             GitInvocation(
                 tokens=tuple(_expand_long_options(rest)),
@@ -802,11 +818,11 @@ def resolve_invocations(parsed: shellparse.ParseResult) -> list[GitInvocation]:
                 raw=command.raw,
                 nested_depth=command.nested_depth,
                 dynamic_args=_dynamic_args(command.argv, dynamic, rest),
-                cwd_is_dynamic=extra["cwd"] is not None
-                and any(
-                    flag and arg == extra["cwd"] for arg, flag in zip(command.argv, dynamic)
+                cwd_is_dynamic=any(
+                    dynamic[idx + 1] for idx in cwd_indices if idx + 1 < len(dynamic)
                 ),
                 steps=command.steps,
+                cwd_parts=tuple(extra["cwd_parts"]),  # type: ignore[arg-type]
             )
         )
     return invocations
@@ -969,6 +985,37 @@ def push_targets(refspecs: tuple[str, ...]) -> list[str]:
     return targets
 
 
+def _before_double_dash(tokens: list[str]) -> list[str]:
+    return tokens[: tokens.index("--")] if "--" in tokens else tokens
+
+
+def _is_dry_run(
+    tokens: list[str], flags: frozenset[str], *, allow_short: bool = True
+) -> bool:
+    names = ("-n", "--dry-run") if allow_short else ("--dry-run",)
+    if not _flag_present(flags, *names):
+        return False
+    return not any(t.startswith("--no-d") for t in _before_double_dash(tokens))
+
+
+def _stdin_active(tokens: list[str]) -> bool:
+    """Return True when ``--stdin`` is active (last-flag-wins before ``--``)."""
+    active = False
+    before = _before_double_dash(tokens)
+    short_values = _SHORT_VALUE_OPTIONS.get("fetch", frozenset())
+    index = 0
+    while index < len(before):
+        token = before[index]
+        index += 1
+        if token == "--stdin":
+            active = True
+        elif token.startswith("--no-st") and "=" not in token:
+            active = False
+        elif token in _LONG_VALUE_OPTIONS or token in short_values:
+            index += 1
+    return active
+
+
 def _overwritten_by_fetch(
     subcommand: str, tokens: list[str], flags: frozenset[str], positionals: list[str]
 ) -> list[tuple[str, str]]:
@@ -977,8 +1024,10 @@ def _overwritten_by_fetch(
     ``base`` is the revision whose commits are known to survive, "" if none. A wildcard
     destination is returned as ``("", "")``: any local branch may be meant.
     """
-    if "--dry-run" in flags and not any(t.startswith("--no-d") for t in tokens):
+    if _is_dry_run(tokens, flags, allow_short=False):
         return []
+    if _stdin_active(tokens):
+        return [("", "")]
     forced = _flag_present(flags, "-f", "--force")
     prune = _flag_present(flags, "-p", "--prune")
     remote = positionals[0] if positionals else ""
@@ -1119,7 +1168,7 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             add(RULE_NON_DESTRUCTIVE, detail="reset --soft/--mixed keeps the changes")
 
     elif subcommand == "clean":
-        if _flag_present(flags, "-n", "--dry-run"):
+        if _is_dry_run(tokens[1:], flags):
             add(RULE_NON_DESTRUCTIVE, detail="clean --dry-run only previews")
         elif _flag_present(flags, "-f", "--force"):
             add(
@@ -1132,7 +1181,7 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
     elif subcommand == "push":
         refspecs = tuple(p for p in positionals[1:] if p and not p.startswith("-"))
         broad = _flag_present(flags, "--all", "--mirror", "--tags")
-        if _flag_present(flags, "-n", "--dry-run"):
+        if _is_dry_run(tokens[1:], flags):
             add(
                 RULE_NON_DESTRUCTIVE, detail="push --dry-run does not change the remote"
             )
@@ -1517,7 +1566,7 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
         add(RULE_MERGE, branch_hint=positionals[0] if positionals else None)
 
     elif subcommand == "mv":
-        if _flag_present(flags, "-n", "--dry-run"):
+        if _is_dry_run(tokens[1:], flags):
             add(RULE_NON_DESTRUCTIVE, detail="mv --dry-run only previews")
         elif _flag_present(flags, "-f", "--force"):
             add(
@@ -1536,11 +1585,14 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             )
 
     elif subcommand == "rm":
-        if _flag_present(flags, "-n", "--dry-run") and not _flag_present(
+        cached_only = _flag_present(flags, "--cached") and not any(
+            t.startswith("--no-c") for t in _before_double_dash(tokens[1:])
+        )
+        if _is_dry_run(tokens[1:], flags) and not _flag_present(
             flags, _UNKNOWN_LONG_MARKER
         ):
             add(RULE_NON_DESTRUCTIVE, detail="rm --dry-run only previews")
-        elif _flag_present(flags, "--cached") and not _flag_present(
+        elif cached_only and not _flag_present(
             flags, "-f", "--force", _UNKNOWN_LONG_MARKER
         ):
             add(RULE_NON_DESTRUCTIVE, detail="rm --cached only unstages")
@@ -1665,7 +1717,7 @@ def written_paths(invocation: GitInvocation) -> tuple[str, list[WrittenPath]]:
         return "", _created_paths(subcommand, rest)
     if subcommand == "mv":
         flags, positionals = _parse_flags(rest, "mv")
-        if _flag_present(flags, "-n", "--dry-run") or len(positionals) < 2:
+        if _is_dry_run(rest, flags) or len(positionals) < 2:
             return "", []
         return "", [WrittenPath(path, path) for path in positionals if path]
     if subcommand not in ("checkout", "reset", "restore"):
