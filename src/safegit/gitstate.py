@@ -80,6 +80,7 @@ class RepoState:
     ahead: int = -1
     behind: int = -1
     limitations: tuple[str, ...] = ()
+    status_probed: bool = True
 
     @property
     def work_in_progress(self) -> int:
@@ -372,6 +373,78 @@ def _parse_status_v2(
     )
 
 
+def _read_default_branch_from_disk(common_dir: str) -> str:
+    """Read ``refs/remotes/origin/HEAD`` directly from disk without spawning git."""
+    if not common_dir:
+        return ""
+    head_file = os.path.join(common_dir, "refs", "remotes", "origin", "HEAD")
+    try:
+        raw = pathlib.Path(head_file).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if raw.startswith("ref:"):
+        target = raw[4:].strip()
+        if target.startswith("refs/remotes/origin/"):
+            return target[len("refs/remotes/origin/") :]
+        return target.split("/", 1)[-1]
+    return ""
+
+
+def _read_head_from_disk(
+    git_dir: str,
+    common_dir: str,
+) -> tuple[str, bool, str, bool, bool]:
+    """Read HEAD oid, unborn, branch, detached directly from ``.git/HEAD``.
+
+    Returns ``(head, unborn, branch, detached, resolved_ok)``.  When the ref
+    cannot be resolved from loose refs or ``packed-refs`` (e.g. reftable),
+    ``resolved_ok`` is ``False`` so the caller can fall back to git.
+    """
+    head_path = os.path.join(git_dir, "HEAD")
+    try:
+        raw = pathlib.Path(head_path).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ("", False, "", False, False)
+    if not raw:
+        return ("", False, "", False, False)
+    if raw.startswith("ref:"):
+        ref = raw[4:].strip()
+        branch = ref[len("refs/heads/") :] if ref.startswith("refs/heads/") else ""
+        # Check loose ref first (git_dir for per-worktree refs, common_dir for shared).
+        for base in (git_dir, common_dir):
+            if not base:
+                continue
+            ref_file = os.path.join(base, *ref.split("/"))
+            try:
+                oid = pathlib.Path(ref_file).read_text(encoding="utf-8", errors="replace").strip()
+                if oid.startswith("ref:"):
+                    # Chained symbolic ref: fall back to git rev-parse --verify HEAD.
+                    return ("", False, branch, False, False)
+                if oid:
+                    return (oid, False, branch, False, True)
+            except OSError:
+                pass
+        # Check packed-refs in common_dir.
+        packed = os.path.join(common_dir or git_dir, "packed-refs")
+        try:
+            with open(packed, "r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    if not line or line[0] in ("#", "^"):
+                        continue
+                    parts = line.strip().split(" ", 1)
+                    if len(parts) == 2 and parts[1] == ref:
+                        return (parts[0], False, branch, False, True)
+        except OSError:
+            pass
+        # Reftable repos store refs in reftable/ instead of loose/packed-refs.
+        if os.path.isdir(os.path.join(common_dir or git_dir, "reftable")):
+            return ("", False, branch, False, False)
+        # Unborn branch (ref does not exist yet).
+        return ("", True, branch, False, True)
+    # Detached HEAD (raw hex OID).
+    return (raw, False, "", True, True)
+
+
 def _default_branch(
     root: str,
     timeout: float,
@@ -414,12 +487,24 @@ def probe(
     cache: dict[str, RepoState] | None = None,
     budget_seconds: float = DEFAULT_BUDGET_SECONDS,
     full: bool = True,
+    need_status: bool = True,
+    verify_default_branch: bool = False,
 ) -> RepoState:
-    """Collect read-only state for the repository containing ``directory``."""
+    """Collect read-only state for the repository containing ``directory``.
+
+    When ``full=False`` and ``need_status=False``, only ``rev-parse`` is
+    invoked and ``HEAD``/``branch`` are read directly from ``.git/HEAD``,
+    avoiding ``git status`` and ``git symbolic-ref`` subprocesses for
+    operations that do not inspect working-tree dirt or ahead/behind counts.
+    """
     key = os.path.normcase(os.path.abspath(directory))
     if cache is not None and key in cache:
         cached = cache[key]
-        if not full or cached.stash_count >= 0 or not cached.available:
+        if not cached.available:
+            return cached
+        if (not full or cached.stash_count >= 0) and (
+            not need_status or cached.status_probed
+        ):
             return cached
 
     state = _probe_uncached(
@@ -428,12 +513,21 @@ def probe(
         git_executable=git_executable,
         budget=ProbeBudget(budget_seconds),
         full=full,
+        need_status=need_status or full,
+        verify_default_branch=verify_default_branch,
     )
     if cache is not None:
         cache[key] = state
         if state.available and state.root:
             root_key = os.path.normcase(os.path.abspath(state.root))
-            cache.setdefault(root_key, state)
+            existing = cache.get(root_key)
+            if (
+                existing is None
+                or not existing.available
+                or (state.stash_count >= 0 and existing.stash_count < 0)
+                or (state.status_probed and not existing.status_probed)
+            ):
+                cache[root_key] = state
     return state
 
 
@@ -444,6 +538,8 @@ def _probe_uncached(
     git_executable: str,
     budget: ProbeBudget | None = None,
     full: bool = True,
+    need_status: bool = True,
+    verify_default_branch: bool = False,
 ) -> RepoState:
     env = build_env()
     budget = budget or ProbeBudget(timeout + 1.0)
@@ -497,50 +593,86 @@ def _probe_uncached(
     ahead = behind = -1
     staged = unstaged = untracked = conflicted = 0
 
-    status_code, status_out, status_err = ask(
-        ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--no-renames"],
-        cwd=root,
-        timeout=timeout,
-        env=env,
-        git_executable=git_executable,
-        budget=budget,
-    )
-    if status_code == 0:
-        (
-            head,
-            unborn,
-            branch,
-            detached,
-            upstream,
-            ahead,
-            behind,
-            staged,
-            unstaged,
-            untracked,
-            conflicted,
-            status_limits,
-        ) = _parse_status_v2(status_out)
-        limitations.extend(status_limits)
-    elif status_code == -4:
-        return RepoState(
-            available=False,
-            reason=STATE_REASON_BUDGET,
-            root=root,
-            branch=branch,
-            head=head,
+    status_probed = False
+    if need_status or full:
+        status_probed = True
+        status_code, status_out, status_err = ask(
+            ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--no-renames"],
+            cwd=root,
+            timeout=timeout,
+            env=env,
+            git_executable=git_executable,
+            budget=budget,
         )
-    elif status_code == -1:
-        return RepoState(
-            available=False,
-            reason=STATE_REASON_TIMEOUT,
-            root=root,
-            branch=branch,
-            head=head,
-        )
+        if status_code == 0:
+            (
+                head,
+                unborn,
+                branch,
+                detached,
+                upstream,
+                ahead,
+                behind,
+                staged,
+                unstaged,
+                untracked,
+                conflicted,
+                status_limits,
+            ) = _parse_status_v2(status_out)
+            limitations.extend(status_limits)
+        elif status_code == -4:
+            return RepoState(
+                available=False,
+                reason=STATE_REASON_BUDGET,
+                root=root,
+                branch=branch,
+                head=head,
+            )
+        elif status_code == -1:
+            return RepoState(
+                available=False,
+                reason=STATE_REASON_TIMEOUT,
+                root=root,
+                branch=branch,
+                head=head,
+            )
+        else:
+            limitations.append("WORKTREE_STATUS_UNAVAILABLE")
+            if status_err:
+                limitations.append("STATUS_STDERR_PRESENT")
     else:
-        limitations.append("WORKTREE_STATUS_UNAVAILABLE")
-        if status_err:
-            limitations.append("STATUS_STDERR_PRESENT")
+        head, unborn, branch, detached, resolved_ok = _read_head_from_disk(
+            git_dir, common_dir
+        )
+        if not resolved_ok:
+            # Fallback for reftable or unusual HEAD layouts.
+            h_code, h_out, _ = ask(
+                ["rev-parse", "--verify", "HEAD"],
+                cwd=root,
+                timeout=timeout,
+                env=env,
+                git_executable=git_executable,
+                budget=budget,
+            )
+            if h_code == 0 and h_out.strip():
+                head = h_out.strip()
+                unborn = False
+            elif h_code > 0:
+                unborn = True
+                head = ""
+            if not branch and not detached:
+                b_code, b_out, _ = ask(
+                    ["symbolic-ref", "--quiet", "--short", "HEAD"],
+                    cwd=root,
+                    timeout=timeout,
+                    env=env,
+                    git_executable=git_executable,
+                    budget=budget,
+                )
+                if b_code == 0 and b_out.strip():
+                    branch = b_out.strip()
+                elif not unborn:
+                    detached = True
 
     stash_count = -1
     worktrees: list[str] = [root]
@@ -581,8 +713,10 @@ def _probe_uncached(
         else:
             limitations.append("WORKTREE_STATE_UNAVAILABLE")
 
-    default_branch = _default_branch(
-        root, timeout, env, git_executable, budget, check_config=full
+    default_branch = (
+        _default_branch(root, timeout, env, git_executable, budget, check_config=full)
+        if (full or verify_default_branch)
+        else _read_default_branch_from_disk(common_dir)
     )
 
     if unanswered:
@@ -616,6 +750,7 @@ def _probe_uncached(
             limitations
             + (["UNTRACKED_ENTRIES_ARE_DIRECTORY_LEVEL"] if untracked else [])
         ),
+        status_probed=status_probed,
     )
 
 

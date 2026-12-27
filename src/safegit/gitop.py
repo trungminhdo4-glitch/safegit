@@ -272,6 +272,7 @@ _SHORT_VALUE_OPTIONS: dict[str, frozenset[str]] = {
     "config": frozenset({"-f"}),
     "worktree": frozenset({"-b", "-B"}),
     "reset": frozenset(),
+    "update-ref": frozenset({"-m"}),
 }
 
 # Options with an optional value, which git only accepts attached (``-uno``).
@@ -285,21 +286,63 @@ _SHORT_ALIASES: dict[str, dict[str, str]] = {
 
 _INLINE_CONFIG_RISK_KEYS: tuple[str, ...] = (
     "core.hookspath",
+    "core.fsmonitor",
     "core.sshcommand",
+    "core.editor",
+    "core.pager",
+    "core.askpass",
+    "core.gitproxy",
     "commit.gpgsign",
+    "tag.gpgsign",
+    "gpg.program",
+    "diff.external",
     "user.email",
     "user.name",
     "protocol.file.allow",
     "url.",
     "credential.helper",
     "http.",
-    "core.editor",
     "safe.directory",
 )
 
+# Config keys whose override to any value on a sensitive subcommand bypasses
+# hooks, signing, or injects an external command.
 _HOOK_BYPASS_CONFIG_KEYS: tuple[str, ...] = (
     "core.hookspath",
+    "core.sshcommand",
+    "core.editor",
+    "credential.helper",
+    "core.askpass",
+    "core.gitproxy",
+    "gpg.program",
+)
+
+# Signing keys that bypass verification when set to a falsy value (or via
+# --config-env where the value is only known at run time).
+_HOOK_BYPASS_FALSE_CONFIG_KEYS: tuple[str, ...] = (
     "commit.gpgsign",
+    "tag.gpgsign",
+)
+
+# Config keys that execute arbitrary commands even on read-only subcommands
+# (status, log, diff, show) unless set to a known benign value.
+_EXEC_CONFIG_KEYS: tuple[str, ...] = (
+    "core.fsmonitor",
+    "core.pager",
+    "diff.external",
+)
+
+_BENIGN_EXEC_CONFIG_VALUES: frozenset[str] = frozenset(
+    {"false", "0", "no", "cat", ""}
+)
+
+# Remote-transport command keys that execute on network read-only subcommands
+# such as ls-remote as well as mutating subcommands.
+_TRANSPORT_EXEC_CONFIG_KEYS: tuple[str, ...] = (
+    "core.sshcommand",
+    "credential.helper",
+    "core.askpass",
+    "core.gitproxy",
 )
 
 _DANGEROUS_LONG_OPTIONS: tuple[str, ...] = (
@@ -544,6 +587,9 @@ _ABBREVIATED_LONG_OPTIONS: dict[str, frozenset[str]] = {
         "--continue --abort --skip --quit --quiet --edit-todo --onto --strategy"
         " --strategy-option --no-verify".split()
     ),
+    "update-ref": frozenset(
+        "--stdin --no-deref --create-reflog -d -m -z".split()
+    ),
 }
 
 _CONFIG_SENSITIVE_SUBCOMMANDS: frozenset[str] = frozenset(
@@ -678,6 +724,8 @@ class GitInvocation:
     steps: tuple[tuple[str, str], ...] = ()
     # Non-empty -C arguments in order; git applies them cumulatively.
     cwd_parts: tuple[str, ...] = ()
+    # Global --config-env=<key>=<envvar> overrides (runtime-resolved values).
+    config_env_overrides: tuple[tuple[str, str], ...] = ()
 
     @property
     def argv(self) -> tuple[str, ...]:
@@ -724,6 +772,7 @@ def _split_global_options(tokens: list[str]) -> tuple[list[str], dict[str, objec
         "git_dir": None,
         "work_tree": None,
         "config": [],
+        "config_env": [],
     }
     index = 0
     while index < len(tokens):
@@ -760,7 +809,30 @@ def _split_global_options(tokens: list[str]) -> tuple[list[str], dict[str, objec
             if "=" in pair:
                 key, _, value = pair.partition("=")
                 extra["config"].append((key.lower(), value))  # type: ignore[union-attr]
+            elif pair:
+                extra["config"].append((pair.lower(), "true"))  # type: ignore[union-attr]
             index += 2
+            continue
+        if token.startswith("-c") and len(token) > 2:
+            pair = token[2:]
+            key, sep, value = pair.partition("=")
+            if key:
+                extra["config"].append((key.lower(), value if sep else "true"))  # type: ignore[union-attr]
+            index += 1
+            continue
+        if token == "--config-env" and index + 1 < len(tokens):
+            pair = tokens[index + 1]
+            key, _, env_var = pair.partition("=")
+            if key:
+                extra["config_env"].append((key.lower(), env_var))  # type: ignore[union-attr]
+            index += 2
+            continue
+        if token.startswith("--config-env="):
+            pair = token.split("=", 1)[1]
+            key, _, env_var = pair.partition("=")
+            if key:
+                extra["config_env"].append((key.lower(), env_var))  # type: ignore[union-attr]
+            index += 1
             continue
         if token.startswith(("--exec-path", "--namespace")):
             index += 2 if "=" not in token else 1
@@ -823,6 +895,7 @@ def resolve_invocations(parsed: shellparse.ParseResult) -> list[GitInvocation]:
                 ),
                 steps=command.steps,
                 cwd_parts=tuple(extra["cwd_parts"]),  # type: ignore[arg-type]
+                config_env_overrides=tuple(extra["config_env"]),  # type: ignore[arg-type]
             )
         )
     return invocations
@@ -998,11 +1071,11 @@ def _is_dry_run(
     return not any(t.startswith("--no-d") for t in _before_double_dash(tokens))
 
 
-def _stdin_active(tokens: list[str]) -> bool:
+def _stdin_active(tokens: list[str], *, subcommand: str = "fetch") -> bool:
     """Return True when ``--stdin`` is active (last-flag-wins before ``--``)."""
     active = False
     before = _before_double_dash(tokens)
-    short_values = _SHORT_VALUE_OPTIONS.get("fetch", frozenset())
+    short_values = _SHORT_VALUE_OPTIONS.get(subcommand, frozenset())
     index = 0
     while index < len(before):
         token = before[index]
@@ -1100,14 +1173,52 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
 
     for key, value in invocation.config_overrides:
         normalized = key.lower()
+        if any(normalized.startswith(risk) for risk in _EXEC_CONFIG_KEYS):
+            if value.lower() not in _BENIGN_EXEC_CONFIG_VALUES:
+                add(RULE_CONFIG_INLINE, detail="-c %s=%s" % (key, value))
+                add(RULE_HOOK_BYPASS, detail="-c %s=%s" % (key, value))
+            continue
+        if (
+            subcommand == "ls-remote"
+            and any(normalized.startswith(risk) for risk in _TRANSPORT_EXEC_CONFIG_KEYS)
+        ):
+            add(RULE_CONFIG_INLINE, detail="-c %s=%s" % (key, value))
+            add(RULE_HOOK_BYPASS, detail="-c %s=%s" % (key, value))
+            continue
         if subcommand not in _CONFIG_SENSITIVE_SUBCOMMANDS:
             continue
         if any(normalized.startswith(risk) for risk in _INLINE_CONFIG_RISK_KEYS):
             add(RULE_CONFIG_INLINE, detail="-c %s=%s" % (key, value))
-        if any(normalized.startswith(risk) for risk in _HOOK_BYPASS_CONFIG_KEYS) and (
-            value.lower() in ("false", "0", "no", "nul", "/dev/null", "")
-        ):
+        if any(normalized.startswith(risk) for risk in _HOOK_BYPASS_CONFIG_KEYS):
             add(RULE_HOOK_BYPASS, detail="-c %s=%s" % (key, value))
+        elif any(
+            normalized.startswith(risk) for risk in _HOOK_BYPASS_FALSE_CONFIG_KEYS
+        ) and value.strip().lower() in ("false", "0", "no", "nul", "/dev/null", ""):
+            add(RULE_HOOK_BYPASS, detail="-c %s=%s" % (key, value))
+
+    for key, env_var in invocation.config_env_overrides:
+        normalized = key.lower()
+        detail = "--config-env=%s=%s" % (key, env_var)
+        if any(normalized.startswith(risk) for risk in _EXEC_CONFIG_KEYS):
+            add(RULE_CONFIG_INLINE, detail=detail)
+            add(RULE_HOOK_BYPASS, detail=detail)
+            continue
+        if (
+            subcommand == "ls-remote"
+            and any(normalized.startswith(risk) for risk in _TRANSPORT_EXEC_CONFIG_KEYS)
+        ):
+            add(RULE_CONFIG_INLINE, detail=detail)
+            add(RULE_HOOK_BYPASS, detail=detail)
+            continue
+        if subcommand not in _CONFIG_SENSITIVE_SUBCOMMANDS:
+            continue
+        if any(normalized.startswith(risk) for risk in _INLINE_CONFIG_RISK_KEYS):
+            add(RULE_CONFIG_INLINE, detail=detail)
+        if any(
+            normalized.startswith(risk)
+            for risk in _HOOK_BYPASS_CONFIG_KEYS + _HOOK_BYPASS_FALSE_CONFIG_KEYS
+        ):
+            add(RULE_HOOK_BYPASS, detail=detail)
 
     bypass_env = {
         "HUSKY",
@@ -1396,8 +1507,13 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             add(RULE_NON_DESTRUCTIVE, detail="checkout -b creates a branch")
 
     elif subcommand == "restore":
-        staged_only = _flag_present(flags, "--staged") and not _flag_present(
-            flags, "--worktree"
+        staged_only = (
+            _flag_present(flags, "--staged")
+            and not _flag_present(flags, "--worktree")
+            and not any(
+                t.startswith("--no-s") and "=" not in t
+                for t in _before_double_dash(tokens[1:])
+            )
         )
         if staged_only:
             add(RULE_NON_DESTRUCTIVE, detail="restore --staged only unstages")
@@ -1477,6 +1593,15 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
         add(
             RULE_NON_DESTRUCTIVE,
             detail="update-index --refresh only refreshes stat info",
+        )
+
+    elif subcommand == "update-ref" and _stdin_active(
+        tokens[1:], subcommand="update-ref"
+    ):
+        add(
+            RULE_REF_WRITE,
+            detail="update-ref --stdin reads arbitrary ref mutations from stdin",
+            ambiguity="stdin_ref_mutations",
         )
 
     elif subcommand in ("update-ref", "symbolic-ref", "pack-refs", "update-index"):

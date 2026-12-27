@@ -138,7 +138,9 @@ def _render_decision_lines(decision: engine.Decision) -> list[str]:
     for finding in decision.findings:
         if finding.verdict == ALLOW:
             continue
-        lines.append("  [%s] %s" % (finding.verdict, finding.message))
+        lines.append("  [%s] %s (%s)" % (finding.verdict, finding.message, finding.rule_id))
+        if finding.recovery_hint:
+            lines.append("      recovery: %s" % finding.recovery_hint)
         if finding.evidence:
             relevant = {
                 key: value
@@ -353,6 +355,9 @@ def _hook_reason(decision: engine.Decision) -> str:
     parts = ["SafeGit %s (%s)." % (decision.verdict, decision.reason_code)]
     for finding in blocked[:3]:
         parts.append("%s: %s" % (finding.rule_id, finding.message))
+    hint = decision.recovery_hint
+    if hint:
+        parts.append("Recovery: %s" % hint)
     parts.append("Do not retry the same command; ask the owner or use the suggested alternative.")
     return " ".join(parts)[:1200]
 

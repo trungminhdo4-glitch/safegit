@@ -58,6 +58,36 @@ REASON_UNKNOWN_PATH = "UNKNOWN_PATH_OR_BRANCH_UNRESOLVED"
 REASON_UNKNOWN_NONINTERACTIVE = "UNKNOWN_REQUIRES_OWNER_BUT_NONINTERACTIVE"
 REASON_OUT_OF_SCOPE = "OUT_OF_GUARDED_SCOPE"
 
+_STATUS_DEPENDENT_RULES: frozenset[str] = frozenset(
+    {
+        gitop.RULE_RESET_HARD,
+        gitop.RULE_RESET_KEEP,
+        gitop.RULE_CLEAN_FORCE,
+        gitop.RULE_CHECKOUT_DISCARD,
+        gitop.RULE_RESTORE_WORKTREE,
+        gitop.RULE_ADD_ALL,
+        gitop.RULE_PUSH_FORCE,
+        gitop.RULE_PUSH_FORCE_LEASE,
+        gitop.RULE_PUSH_DELETE,
+        gitop.RULE_PUSH_PLAIN,
+        gitop.RULE_PUSH_BROAD,
+        gitop.RULE_CHECKOUT_SWITCH,
+        gitop.RULE_RM_TRACKED,
+    }
+)
+
+_LIGHT_STATE_RULES: frozenset[str] = frozenset(
+    {
+        gitop.RULE_BRANCH_DELETE_FORCE,
+        gitop.RULE_BRANCH_DELETE_SAFE,
+        gitop.RULE_COMMIT_AMEND,
+        gitop.RULE_COMMIT_PLAIN,
+        gitop.RULE_WORKTREE_REMOVE,
+        gitop.RULE_STASH_DESTROY,
+        gitop.RULE_REBASE,
+    }
+)
+
 _STATE_DEPENDENT_RULES: frozenset[str] = frozenset(
     {
         gitop.RULE_RESET_HARD,
@@ -147,12 +177,16 @@ _READ_VERBS: frozenset[str] = frozenset(
 
 _ALTERNATIVES: dict[str, str] = {
     gitop.RULE_RESET_HARD: "commit or stash first, or use 'git reset --soft' to keep changes staged",
+    gitop.RULE_RESET_KEEP: "commit or stash local edits before resetting",
     gitop.RULE_CLEAN_FORCE: "preview with 'git clean -n' and remove specific paths instead",
     gitop.RULE_CHECKOUT_DISCARD: "stash the changes first, or restore a single file you inspected",
     gitop.RULE_RESTORE_WORKTREE: "use 'git restore --staged <path>' to unstage without losing edits",
     gitop.RULE_STASH_DESTROY: "apply or export the stash before dropping it",
     gitop.RULE_PUSH_FORCE: "use 'git push --force-with-lease', or open a pull request",
     gitop.RULE_PUSH_FORCE_LEASE: "push normal commits, or ask the owner to approve the rewrite",
+    gitop.RULE_PUSH_DELETE: "ask the owner before deleting a remote branch",
+    gitop.RULE_PUSH_BROAD: "push an explicit branch refspec instead of --all/--mirror/--tags",
+    gitop.RULE_PUSH_PLAIN: "push to a non-protected feature branch or open a pull request",
     gitop.RULE_BRANCH_DELETE_FORCE: "merge the branch first, or use 'git branch -d'",
     gitop.RULE_COMMIT_AMEND: "create an additional commit instead of rewriting one",
     gitop.RULE_REBASE: "merge instead of rebasing, or ask the owner to approve the rebase",
@@ -162,10 +196,31 @@ _ALTERNATIVES: dict[str, str] = {
     gitop.RULE_RM_TRACKED: "use 'git rm --cached <path>' to untrack without deleting the working-tree file",
     gitop.RULE_ADD_ALL: "stage explicit paths instead of everything",
     gitop.RULE_HOOK_BYPASS: "let the configured hooks run; do not bypass verification",
+    gitop.RULE_CONFIG_INLINE: "remove inline -c/--config-env overrides or ask the owner to configure the repo",
+    gitop.RULE_CONFIG_WRITE: "ask the owner to update git configuration",
+    gitop.RULE_REPO_OVERRIDE: "run git inside the target repository without --git-dir/--work-tree/GIT_* overrides",
+    gitop.RULE_REF_WRITE: "use high-level branch/tag commands with explicit ref names instead of plumbing ref writes",
+    gitop.RULE_REMOTE_CHANGE: "ask the owner before modifying git remotes",
+    gitop.RULE_TAG_DELETE: "ask the owner before deleting or force-moving tags",
+    gitop.RULE_SUBMODULE_CHANGE: "ask the owner before mutating git submodules",
+    gitop.RULE_OTHER: "use a standard, explicit git subcommand and flags",
+    "command.parse": "simplify the shell command into explicit literal arguments without dynamic flags",
+    "git.state": "ensure the repository is accessible and retry",
     policy_module.FS_PROTECTED_WRITE: "edit the file as the owner, outside of the agent session",
     policy_module.FS_SECRET_WRITE: "never write credentials from an agent session",
     policy_module.FS_CI_WRITE: "ask the owner to change CI configuration",
+    policy_module.FS_REPO_ESCAPE_WRITE: "keep writes inside the guarded repository root",
 }
+
+
+def _recovery_hint_for(rule: str, verdict: str, action: str = "") -> str:
+    if verdict == ALLOW:
+        return ""
+    hint = _ALTERNATIVES.get(rule, "")
+    if verdict == REQUIRE_OWNER:
+        approve_note = "Request owner approval with 'safegit approve --command ...'."
+        return ("%s. %s" % (hint, approve_note)) if hint else approve_note
+    return hint
 
 
 @dataclasses.dataclass
@@ -177,6 +232,11 @@ class Finding:
     action: str
     evidence: dict[str, Any] = dataclasses.field(default_factory=dict)
     limitations: list[str] = dataclasses.field(default_factory=list)
+    recovery_hint: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.recovery_hint and self.verdict != ALLOW:
+            self.recovery_hint = _recovery_hint_for(self.rule_id, self.verdict, self.action)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -185,6 +245,7 @@ class Finding:
             "reason_code": self.reason_code,
             "message": self.message,
             "action": self.action,
+            "recovery_hint": self.recovery_hint,
             "evidence": dict(self.evidence),
             "limitations": list(self.limitations),
         }
@@ -209,11 +270,44 @@ class Decision:
     def blocked(self) -> bool:
         return self.verdict != ALLOW
 
+    def _primary_blocking_finding(self) -> Finding | None:
+        if self.verdict == ALLOW:
+            return None
+        for finding in self.findings:
+            if finding.verdict == self.verdict:
+                return finding
+        for finding in self.findings:
+            if finding.verdict != ALLOW:
+                return finding
+        return None
+
+    @property
+    def primary_rule_id(self) -> str:
+        primary = self._primary_blocking_finding()
+        return primary.rule_id if primary is not None else ""
+
+    @property
+    def primary_reason(self) -> str:
+        primary = self._primary_blocking_finding()
+        return primary.message if primary is not None else ""
+
+    @property
+    def recovery_hint(self) -> str:
+        primary = self._primary_blocking_finding()
+        if primary is None:
+            return ""
+        return primary.recovery_hint or _recovery_hint_for(
+            primary.rule_id, self.verdict, primary.action
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema": "safegit.decision/1",
             "verdict": self.verdict,
             "reason_code": self.reason_code,
+            "rule_id": self.primary_rule_id,
+            "reason": self.primary_reason,
+            "recovery_hint": self.recovery_hint,
             "tool_name": self.tool_name,
             "policy_profile": self.policy_profile,
             "policy_digest": self.policy_digest,
@@ -446,7 +540,9 @@ def _views_match_secret(views: list[tuple[str, str]], patterns: Any) -> bool:
     )
 
 
-def _state_for(ctx: EngineContext, directory: str) -> gitstate.RepoState:
+def _state_for(
+    ctx: EngineContext, directory: str, *, need_status: bool = True
+) -> gitstate.RepoState:
     if shellscope.is_remote_path(directory):
         return gitstate.RepoState(available=False, reason="REMOTE_PATH_NOT_PROBED")
     return gitstate.probe(
@@ -455,6 +551,7 @@ def _state_for(ctx: EngineContext, directory: str) -> gitstate.RepoState:
         git_executable=ctx.git_executable,
         cache=ctx.state_cache,
         full=False,
+        need_status=need_status,
     )
 
 
@@ -576,7 +673,9 @@ def _link_escape(ctx: EngineContext, absolute: str) -> tuple[str, str]:
     current = absolute
     while True:
         if _is_link(current):
-            state = _state_for(ctx, _outside_git_dir(os.path.dirname(current)))
+            state = _state_for(
+                ctx, _outside_git_dir(os.path.dirname(current)), need_status=False
+            )
             if state.available and state.root:
                 try:
                     os.stat(current)
@@ -1139,7 +1238,10 @@ def _git_write_findings(
     if not targets:
         return []
     raw = invocation.describe()
-    root = _guard_root(_state_for(ctx, directory), directory)
+    root = _guard_root(
+        _state_for(ctx, directory, need_status=False) if source else gitstate.RepoState(available=False, reason=""),
+        directory,
+    )
     findings = []
     for target in targets:
         absolute = os.path.join(root if target.from_top and root else directory, target.path)
@@ -1216,7 +1318,11 @@ def _path_finding(
 ) -> Finding | None:
     """The guarded-path finding for one possible write target, if any."""
     policy = ctx.policy
-    reporoot = _guard_root(_state_for(ctx, ctx.cwd), ctx.cwd) if root is None else root
+    reporoot = (
+        _guard_root(gitstate.RepoState(available=False, reason=""), ctx.cwd)
+        if root is None
+        else root
+    )
     relative, inside = _relative_to(absolute, reporoot)
     views = _path_views(absolute, relative, reporoot)
     if _views_match_secret(views, policy.secret_paths):
@@ -1281,7 +1387,7 @@ def _evaluate_file_action(
         else os.path.join(_action_dir(ctx, action.cwd), action.path)
     )
     probed = _probe_directory(ctx, absolute)
-    state = _state_for(ctx, probed)
+    state = _state_for(ctx, probed, need_status=False)
     reporoot = _guard_root(state, probed)
     relative, inside = _relative_to(absolute, reporoot)
     findings: list[Finding] = []
@@ -1999,6 +2105,14 @@ def _op_finding(
             limitations.append("DIRTY_WORKTREE_SWITCH:%d" % state.work_in_progress)
         emit()
 
+    elif rule == gitop.RULE_REF_WRITE and op.ambiguity == "stdin_ref_mutations":
+        emit(
+            final_verdict=DENY,
+            final_reason=REASON_DENY_POLICY,
+            final_detail="update-ref --stdin reads arbitrary ref mutations from stdin (fail-closed)",
+            extra={"stdin_ref_mutations": True},
+        )
+
     elif rule == gitop.RULE_OTHER:
         emit(
             final_verdict=UNKNOWN,
@@ -2287,6 +2401,39 @@ def _unknown_directory_findings(
     return findings
 
 
+def _invocation_probe_mode(
+    invocation: gitop.GitInvocation,
+    ops: list[gitop.GitOp],
+    *,
+    policy: policy_module.Policy,
+    has_chain: bool,
+) -> str:
+    """Return the minimum git probe needed for ``invocation``: 'none', 'light', or 'status'.
+
+    Demand-driven probing avoids spawning ``git`` subprocesses for pure
+    read-only or unconditionally decided operations while strictly preserving
+    fail-closed semantics for every state-dependent or owner-gated decision.
+    """
+    for op in ops:
+        if op.rule_id in _STATUS_DEPENDENT_RULES or op.ambiguity in (
+            "path_or_ref",
+            "conflict_side",
+            "mv_force",
+            "merge_abort",
+        ):
+            return "status"
+    for op in ops:
+        if op.rule_id in _LIGHT_STATE_RULES or op.ambiguity == "stash_pop":
+            return "light"
+    if gitop.written_paths(invocation)[1]:
+        return "light"
+    if has_chain:
+        return "light"
+    if any(policy.rule_verdict(op.rule_id) == REQUIRE_OWNER for op in ops):
+        return "light"
+    return "none"
+
+
 def _invocation_findings(
     invocation: gitop.GitInvocation,
     directory: str,
@@ -2295,12 +2442,24 @@ def _invocation_findings(
     effects_by_repo: dict[str, sequence.Effects],
     command_text: str,
     evidence: dict[str, Any],
+    has_chain: bool = False,
 ) -> tuple[list[Finding], list[str]]:
     """Judge one git command in one directory it may run in."""
     policy = ctx.policy
     all_findings: list[Finding] = []
     limitations: list[str] = []
-    invocation_state = _state_for(ctx, directory)
+    ops = gitop.classify_all(invocation)
+    probe_mode = _invocation_probe_mode(
+        invocation, ops, policy=policy, has_chain=has_chain
+    )
+    if probe_mode == "none":
+        invocation_state = gitstate.RepoState(
+            available=False, reason="PROBE_SKIPPED_NOT_NEEDED"
+        )
+    else:
+        invocation_state = _state_for(
+            ctx, directory, need_status=(probe_mode == "status")
+        )
     if invocation_state.available:
         evidence["repo"] = invocation_state.to_dict()
     effects = effects_by_repo.setdefault(
@@ -2313,7 +2472,6 @@ def _invocation_findings(
             invocation_state, branch=effects.branch, upstream="", ahead=-1, behind=-1
         )
     all_findings.extend(_git_write_findings(invocation, directory, ctx=ctx))
-    ops = gitop.classify_all(invocation)
     for op in ops:
         findings, extra = _op_finding(
             op,
@@ -2409,10 +2567,7 @@ def _command_findings(
         findings.append(_parse_finding(parsed.unknown_reasons, command))
     invocations = gitop.resolve_invocations(parsed)
     reporoot = ""
-    if invocations:
-        state = _state_for(ctx, base)
-        reporoot = _guard_root(state, base)
-    elif _command_path_tokens(parsed):
+    if invocations or _command_path_tokens(parsed) or _text_may_write(parsed, command):
         reporoot = _guard_root(gitstate.RepoState(available=False, reason=""), base)
     path_findings, warnings = _conservative_path_findings(
         parsed, command, ctx=ctx, reporoot=reporoot
@@ -2421,6 +2576,7 @@ def _command_findings(
     limitations.extend(warnings)
     if not invocations and not path_findings:
         evidence.setdefault("scope", "no_guarded_action")
+    has_chain = len(invocations) > 1 or bool(effects_by_repo)
     for invocation in invocations:
         if invocation.dynamic_args:
             limitations.append("DYNAMIC_GIT_ARGUMENT")
@@ -2432,6 +2588,7 @@ def _command_findings(
             effects_by_repo=effects_by_repo,
             command_text=command,
             evidence=evidence,
+            has_chain=has_chain,
         )
         findings.extend(found)
         limitations.extend(extra)
@@ -2452,6 +2609,7 @@ def _identity(invocation: gitop.GitInvocation) -> tuple[Any, ...]:
         invocation.git_dir_hint,
         invocation.work_tree_hint,
         invocation.config_overrides,
+        invocation.config_env_overrides,
         invocation.env_assignments,
         invocation.dynamic_args,
     )
@@ -2572,6 +2730,7 @@ def _added_findings(
                 effects_by_repo=effects,
                 command_text=command,
                 evidence={},  # approvals stay bound to the conservative reading
+                has_chain=len(invocations) > 1 or bool(effects),
             )
             findings.extend(finding for finding in found if finding.verdict != ALLOW)
         if unknown and not (
@@ -2685,9 +2844,31 @@ def _evaluate(
             out_of_scope=call.out_of_scope,
         )
 
+    verdict = most_restrictive(*[finding.verdict for finding in all_findings])
     if last_base and "repo" not in evidence:
-        # Approvals and receipts are bound to the repository the command runs in.
-        evidence["repo"] = _state_for(ctx, last_base).to_dict()
+        if verdict == REQUIRE_OWNER or any(
+            finding.verdict == REQUIRE_OWNER for finding in all_findings
+        ):
+            # Approvals are bound to the repository root, branch, and HEAD.
+            evidence["repo"] = gitstate.probe(
+                last_base,
+                timeout=ctx.timeout,
+                git_executable=ctx.git_executable,
+                cache=ctx.state_cache,
+                full=False,
+                need_status=False,
+                verify_default_branch=True,
+            ).to_dict()
+        else:
+            fast_root = _guard_root(
+                gitstate.RepoState(available=False, reason=""), last_base
+            )
+            if fast_root:
+                evidence["repo"] = {
+                    "available": True,
+                    "root": fast_root,
+                    "probe_skipped": True,
+                }
     incomplete = gitstate.decision_is_incomplete()
     if incomplete and any(
         finding.verdict == ALLOW
@@ -2705,7 +2886,7 @@ def _evaluate(
                 action=call.tool_name,
             )
         )
-    verdict = most_restrictive(*[finding.verdict for finding in all_findings])
+        verdict = most_restrictive(*[finding.verdict for finding in all_findings])
 
     approved_rule = ""
     approval_id = ""
