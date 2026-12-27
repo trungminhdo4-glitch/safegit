@@ -1878,7 +1878,14 @@ def _op_finding(
         emit()
 
     elif rule == gitop.RULE_RM_TRACKED:
-        forced = bool(op.flags & {"-f", "--force"}) and "--cached" not in op.flags
+        rm_tokens = list(op.invocation.tokens[1:])
+        rm_opts = (
+            rm_tokens[: rm_tokens.index("--")] if "--" in rm_tokens else rm_tokens
+        )
+        cached_only = "--cached" in op.flags and not any(
+            t.startswith("--no-c") for t in rm_opts
+        )
+        forced = bool(op.flags & {"-f", "--force"}) and not cached_only
         paths = _pathspecs(op.positionals)
         if forced and state.available and paths:
             if any(p in ("*",) for p in paths):
@@ -2441,6 +2448,7 @@ def _identity(invocation: gitop.GitInvocation) -> tuple[Any, ...]:
     return (
         invocation.tokens,
         invocation.cwd_hint,
+        invocation.cwd_parts,
         invocation.git_dir_hint,
         invocation.work_tree_hint,
         invocation.config_overrides,
@@ -2458,6 +2466,12 @@ def _is_same_everywhere(invocation: gitop.GitInvocation) -> bool:
 def _hinted_directory(
     invocation: gitop.GitInvocation, base: str, *, native: bool
 ) -> str:
+    if invocation.cwd_parts:
+        current = base
+        for part in invocation.cwd_parts:
+            step = shellscope.native_path(part) if native else part
+            current = step if os.path.isabs(step) else os.path.join(current, step)
+        return current
     if not invocation.cwd_hint:
         return base
     hint = invocation.cwd_hint

@@ -278,16 +278,18 @@ def tokenize_marked(
     powershell = dialect == DIALECT_POWERSHELL
     tokens: list[tuple[str, bool]] = []
     current: list[str] = []
+    started = False
     dynamic = False
     quote: str | None = None
     index = 0
     length = len(segment)
 
     def flush() -> None:
-        nonlocal current, dynamic
-        if current:
+        nonlocal current, started, dynamic
+        if current or started:
             tokens.append(("".join(current), dynamic))
         current = []
+        started = False
         dynamic = False
 
     while index < length:
@@ -327,6 +329,7 @@ def tokenize_marked(
 
         if char in ("'", '"'):
             quote = char
+            started = True
             index += 1
             continue
 
