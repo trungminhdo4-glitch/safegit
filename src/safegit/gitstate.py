@@ -417,7 +417,10 @@ def _read_head_from_disk(
             ref_file = os.path.join(base, *ref.split("/"))
             try:
                 oid = pathlib.Path(ref_file).read_text(encoding="utf-8", errors="replace").strip()
-                if oid and not oid.startswith("ref:"):
+                if oid.startswith("ref:"):
+                    # Chained symbolic ref: fall back to git rev-parse --verify HEAD.
+                    return ("", False, branch, False, False)
+                if oid:
                     return (oid, False, branch, False, True)
             except OSError:
                 pass

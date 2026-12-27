@@ -272,6 +272,7 @@ _SHORT_VALUE_OPTIONS: dict[str, frozenset[str]] = {
     "config": frozenset({"-f"}),
     "worktree": frozenset({"-b", "-B"}),
     "reset": frozenset(),
+    "update-ref": frozenset({"-m"}),
 }
 
 # Options with an optional value, which git only accepts attached (``-uno``).
@@ -1192,7 +1193,7 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             add(RULE_HOOK_BYPASS, detail="-c %s=%s" % (key, value))
         elif any(
             normalized.startswith(risk) for risk in _HOOK_BYPASS_FALSE_CONFIG_KEYS
-        ) and value.lower() in ("false", "0", "no", "nul", "/dev/null", ""):
+        ) and value.strip().lower() in ("false", "0", "no", "nul", "/dev/null", ""):
             add(RULE_HOOK_BYPASS, detail="-c %s=%s" % (key, value))
 
     for key, env_var in invocation.config_env_overrides:

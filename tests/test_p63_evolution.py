@@ -72,6 +72,7 @@ class ConfigEnvAndAttachedCTests(unittest.TestCase):
             "git -ccore.hooksPath=/dev/null commit -m x",
             "git -ccore.hooksPath=/tmp/empty commit -m x",
             "git -c core.hooksPath=/tmp/empty commit -m x",
+            'git -c "commit.gpgSign= false" commit -m x',
             "git -ccore.fsmonitor=/tmp/evil status",
             "git -c core.fsmonitor=/tmp/evil status",
             "git -c core.pager=/tmp/evil log",
@@ -137,6 +138,7 @@ class UpdateRefStdinAndNegationsTests(unittest.TestCase):
         for command in (
             "git update-ref refs/heads/topic HEAD",
             "git update-ref --stdin --no-stdin refs/heads/topic HEAD",
+            'git update-ref -m "--stdin" refs/heads/topic HEAD',
         ):
             with self.subTest(command=command):
                 decision = self.decide(command)
@@ -254,6 +256,17 @@ class DemandDrivenProbingTests(unittest.TestCase):
             self.assertNotIn("status", called_cmds)
             self.assertEqual(decision.evidence["repo"]["branch"], "feature")
             self.assertTrue(decision.evidence["repo"]["head"])
+
+
+    def test_chained_symbolic_ref_falls_back_to_git_rev_parse(self) -> None:
+        # Point refs/heads/alias -> refs/heads/feature (chained symref) and switch HEAD to it.
+        git(self.repo.path, "symbolic-ref", "refs/heads/alias", "refs/heads/feature")
+        git(self.repo.path, "symbolic-ref", "HEAD", "refs/heads/alias")
+        state = gitstate.probe(self.repo.path, full=False, need_status=False)
+        self.assertTrue(state.available)
+        self.assertFalse(state.unborn)
+        self.assertEqual(state.branch, "alias")
+        self.assertTrue(len(state.head) >= 40)
 
 
 if __name__ == "__main__":
