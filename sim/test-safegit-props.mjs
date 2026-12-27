@@ -101,3 +101,43 @@ test('property: staged secret-shaped content is blocked, same-length noise is no
     assert.equal(c.verdict, 'ALLOW', `control ${n}: ${file} -> ${c.verdict} ${JSON.stringify(c.json.findings)}`);
   }
 }));
+
+test('property: --no-* negations and update-ref --stdin fail closed with recovery_hint', withSandbox(23, (sb) => {
+  const rng = prng(23);
+  const r = sb.repo('pn', { files: { 'a.txt': 'v0\n', 'b.txt': 'v0\n' } });
+  r.write('a.txt', 'dirty edit\n');
+  r.write('untracked.tmp', 'temp\n');
+  const negatedCases = [
+    'git clean -n --no-dry-run -f',
+    'git clean --dry-run --no-dry-run -fd',
+    'git restore --staged --no-staged a.txt',
+    'git rm --cached --no-cached -f a.txt',
+    'git push --dry-run --no-dry-run --force origin main',
+    'git update-ref --stdin',
+    'git update-ref --no-stdin --stdin',
+    'git --config-env=core.hooksPath=EV commit -m x',
+    'git --config-env core.fsmonitor=EV status',
+    'git -ccore.hooksPath=/dev/null commit -m x',
+  ];
+  for (let n = 0; n < negatedCases.length; n++) {
+    const cmd = negatedCases[n];
+    const d = r.check(cmd);
+    assert.equal(d.verdict, 'DENY', `case ${n}: ${cmd} -> ${d.verdict}`);
+    assert.ok(d.json.rule_id, `case ${n}: missing rule_id for ${cmd}`);
+    assert.ok(d.json.reason, `case ${n}: missing reason for ${cmd}`);
+    assert.ok(d.json.recovery_hint, `case ${n}: missing recovery_hint for ${cmd}`);
+  }
+  // Randomize genuine safe forms to verify zero false-denies.
+  const safeCases = [
+    'git status',
+    'git log --oneline -3',
+    'git restore --staged a.txt',
+    'git clean -n -d',
+    'git rm --cached a.txt',
+  ];
+  for (let n = 0; n < 6; n++) {
+    const cmd = rng.pick(safeCases);
+    const d = r.check(cmd);
+    assert.equal(d.verdict, 'ALLOW', `safe case ${n}: ${cmd} -> ${d.verdict}`);
+  }
+}));

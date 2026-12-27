@@ -102,7 +102,10 @@ specific action without disabling the guard.
   (`~/.gitconfig`), shell profiles and secret paths (`.env`, `*.pem`,
   `*.key`, credentials, `.ssh`, `.aws`) cannot be written by the agent.
 * Verification bypasses: `--no-verify`, `--no-gpg-sign`, `HUSKY=0`,
-  `-c core.hooksPath=...`, `--git-dir`/`--work-tree` redirection.
+  `-c core.hooksPath=...`, `--config-env=...`, command-executing config
+  overrides (`core.fsmonitor`, `core.pager`, `core.sshCommand`,
+  `credential.helper`, `core.editor`), `--git-dir`/`--work-tree` redirection,
+  and stdin ref-mutation plumbing (`git update-ref --stdin`).
 
 ## What does it NOT protect against?
 
@@ -216,15 +219,57 @@ Exit codes: `0` ALLOW, `2` DENY, `3` REQUIRE_OWNER, `4` UNKNOWN, `64` usage,
 `70` internal error. In hook mode, exit `2` means "blocked" and is used for
 every non-ALLOW verdict, including internal errors.
 
-### Measured cost
+#### Machine-readable JSON output & recovery hints
 
-Windows 11, Python 3.12.6, git 2.52, measured with
-`python tools/measure_latency.py`: a full decision costs **~380 ms** (dominated
-by eight read-only `git` subprocess probes), and the OpenCode/Claude hook end to
-end costs **~540 ms** including Python startup. The policy core itself is
-0.05 ms per command. SafeGit keeps an internal probe budget of 6 s, well below
-the installed 15 s hook timeout, so a slow repository escalates instead of
-timing out.
+Every `safegit check --json` decision returns schema `safegit.decision/1` with
+top-level `rule_id`, `reason`, `recovery_hint`, and `evidence` fields so
+autonomous agents can recover cleanly without guessing:
+
+```json
+{
+  "schema": "safegit.decision/1",
+  "verdict": "DENY",
+  "reason_code": "DENY_WOULD_DESTROY_LOCAL_WORK",
+  "rule_id": "git.reset.hard",
+  "reason": "Denied: --hard discards uncommitted work. commit or stash first, or use 'git reset --soft' to keep changes staged.",
+  "recovery_hint": "commit or stash first, or use 'git reset --soft' to keep changes staged",
+  "findings": [
+    {
+      "rule_id": "git.reset.hard",
+      "verdict": "DENY",
+      "reason_code": "DENY_WOULD_DESTROY_LOCAL_WORK",
+      "recovery_hint": "commit or stash first, or use 'git reset --soft' to keep changes staged",
+      "evidence": { "data_loss_confirmed": true, "work_at_risk": 1 }
+    }
+  ]
+}
+```
+
+### Measured cost & safety benchmark
+
+SafeGit uses **demand-driven state probing**: pure read-only operations
+(`git status`, `git log`, `git diff`, `git show`, `git rev-parse`) spawn
+**0 `git` subprocesses**, light state-dependent operations (`commit --amend`,
+`branch -D`, `rebase`) skip `git status` and read `HEAD` directly from `.git`,
+and only working-tree-sensitive operations run `git status --porcelain=v2`.
+
+Windows 11, Python 3.12.10, git 2.52, measured with
+`python tools/measure_latency.py` and `python tools/benchmark_safety.py`:
+
+* **Read-only decision (in-process):** **0.78 ms** mean (0.84 ms p95; down from
+  150 ms — 0 `git` subprocesses)
+* **State-dependent decision (in-process):** **126.9 ms** mean (down from
+  224 ms)
+* **Hook mode end-to-end (`git status`):** **~244 ms** mean including Python
+  process startup (down from ~345 ms); policy core is 0.07 ms per command
+* **Reproducible safety benchmark (`python tools/benchmark_safety.py`):**
+  39 scenarios across legitimate ops, destructive/bypass ops, ambiguous flags,
+  and TOCTOU state drift — **0.00% False-Allow Rate (0/22)**,
+  **0.00% False-Deny Rate (0/17)**, **100% recovery-hint coverage** on blocked
+  decisions.
+
+SafeGit keeps an internal probe budget of 6 s, well below the installed 15 s
+hook timeout, so a slow repository escalates instead of timing out.
 
 ## What does the free version include?
 
