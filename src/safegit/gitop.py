@@ -834,15 +834,17 @@ def _split_global_options(tokens: list[str]) -> tuple[list[str], dict[str, objec
                 extra["config_env"].append((key.lower(), env_var))  # type: ignore[union-attr]
             index += 1
             continue
-        if token.startswith(("--exec-path", "--namespace")):
+        if token.startswith(("--exec-path", "--namespace", "--attr-source")):
             index += 2 if "=" not in token else 1
             continue
         if token in (
             "--no-pager",
             "--paginate",
+            "-p",
             "-P",
             "--bare",
             "--no-replace-objects",
+            "--no-lazy-fetch",
             "--literal-pathspecs",
             "--glob-pathspecs",
             "--noglob-pathspecs",
