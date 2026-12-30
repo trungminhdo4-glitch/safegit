@@ -3,13 +3,11 @@ name: CodeQL
 # Static analysis. Runs on pull requests and on a schedule, with minimal
 # permissions and no secrets.
 
-# The default branch is `agent/preserve/safegit/main`; with `main` alone the
-# push and pull_request triggers never fired and only the schedule ran.
 on:
   push:
-    branches: [main, "agent/preserve/safegit/main"]
+    branches: [main]
   pull_request:
-    branches: [main, "agent/preserve/safegit/main"]
+    branches: [main]
   schedule:
     - cron: "31 4 * * 1"
 

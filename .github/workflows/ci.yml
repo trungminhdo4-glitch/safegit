@@ -4,7 +4,7 @@ on:
   # Branches are tested through their pull request. Running the push as well
   # doubled every job, and GitHub drops macOS jobs it finds no runner for.
   push:
-    branches: [main, "agent/preserve/safegit/main"]
+    branches: [main]
   pull_request:
 
 permissions:
