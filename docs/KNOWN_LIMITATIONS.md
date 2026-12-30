@@ -1,7 +1,7 @@
 # Known limitations
 
 This document is deliberately blunt. Every entry is a real, observed property
-of the current release candidate. Nothing here is hypothetical, and nothing is
+of version 0.1.0. Nothing here is hypothetical, and nothing is
 hidden in a footnote of the README.
 
 ## Enforcement boundaries
@@ -17,10 +17,11 @@ hidden in a footnote of the README.
    the entry says `"onFailure": "block"` (Claude Code 2.1.295 and later; written
    by `safegit install claude`). Older versions stay fail-open. All git calls of
    one decision share a 6 s budget and a timeout ends the whole process tree.
-3. **A live Claude Code end-to-end test was not performed** (no free execution
-   path; a live model call costs money or quota). The hook protocol was
-   verified against the official documentation and by executing the hook
-   itself; the OpenCode integration was verified live with a real agent.
+3. **Claude Code was not tested with a live model.** Claude Code 2.1.332 on
+   Windows was run against a local stand-in for the API that requested fixed Bash
+   calls: `git status` ran, and a hard reset with uncommitted work was denied by
+   SafeGit. Other tools were not covered that way. The OpenCode integration was
+   verified live with a real agent.
 4. **`--pure`, plugin removal and hook removal are off switches.** Deleting the
    hook entry, running OpenCode without plugins, or editing the settings file
    by hand disables the guard. SafeGit blocks *agent* writes to those files,

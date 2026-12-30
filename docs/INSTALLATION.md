@@ -8,14 +8,13 @@
 * `git` on `PATH` (tested with git 2.52 on Windows 11; any recent git works).
 * No third-party Python packages, no network access, no account.
 * Supported hosts: Claude Code (2.1.x), OpenCode (1.18.x), git itself, any CI
-  that can run a command. Verified on Windows 11; Linux/macOS are expected to
-  work (no platform-specific code beyond path case handling) but are not part
-  of the verified configuration - see `docs/COMPATIBILITY` notes in the release
-  receipt.
+  that can run a command. The test suite runs on
+  Windows, Linux and macOS in CI; the agent integrations were tried on Windows 11 only.
 
 ## Install the package
 
-From the release-candidate directory:
+Download the wheel from the
+[release page](https://github.com/trungminhdo4-glitch/safegit/releases), then:
 
 ```bash
 pipx install ./safegit-0.1.0-py3-none-any.whl    # recommended: isolated
@@ -116,7 +115,8 @@ printf '%s' '{"tool_name":"Bash","tool_input":{"command":"git reset --hard"},"cw
 # expect exit=2, a JSON deny object on stdout and a reason on stderr
 ```
 
-A timed-out or failed hook does not block in Claude Code. Keep the hook timeout
+A timed-out or failed hook blocks in Claude Code only because the entry says
+`"onFailure": "block"`, which needs Claude Code 2.1.295 or later. Keep the hook timeout
 (default 15 s) comfortably above SafeGit's internal budget (6 s); `doctor`
 does not verify the timeout, so check the settings file if you changed it.
 

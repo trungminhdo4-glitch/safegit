@@ -4,7 +4,7 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.1.x (current release candidate) | yes, security fixes |
+| 0.1.x | yes, security fixes |
 | anything older | no |
 
 ## Reporting a vulnerability
