@@ -76,6 +76,11 @@ hidden in a footnote of the README.
    `npx -c`, `tmux`, `su -c'...'` without a space and `env env -S '...'` hide the
    command from SafeGit. `export HUSKY=0` is seen, `declare -x HUSKY=0` is not. Text
    after more than 30,000 characters is only read by the simpler of two parsers.
+7h. **Text that a shell turns into a command is not always followed.** Allowed although
+   they run a guarded command: typographic quotes in PowerShell (`git reset “--hard”`),
+   computed words (`git reset ('--ha'+'rd')`), `source <(echo ...)`, and in `cmd /c`
+   `call git ...`, `@git ...`, `g^it ...`, `for /f`, `!X!` and `set HUSKY=0&& git ...`.
+   `git diff --output=file` overwrites a file that is not protected.
 8. **Aliases and functions.** `alias gs='git status'` or a shell function
    named `git` is not resolved from a command string. A command invoked
    through an alias is not recognised as git.
