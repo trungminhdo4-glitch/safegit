@@ -41,6 +41,10 @@ safegit selftest
 (including whether it is the built-in default), the approval store path, the
 detected hook wiring, and the built-in rule self-test.
 
+Both commands also name the install source, for example `commit 0123456789ab`. Compare
+that, not the version number, when you need to know which build is active. `doctor`
+checks the wiring it can read; it does not prove that the host really calls the hook.
+
 ## Create a policy
 
 Without a policy file SafeGit uses the built-in `default` profile and records

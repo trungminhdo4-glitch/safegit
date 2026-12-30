@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+from importlib import metadata
 from typing import Any
 
 from . import (
@@ -175,6 +176,7 @@ def cmd_version(args: argparse.Namespace) -> int:
     payload = {
         "name": "SafeGit",
         "version": __version__,
+        "source": _install_source(),
         "python": "%d.%d.%d" % sys.version_info[:3],
         "git": _git_version(args.git if hasattr(args, "git") else "git"),
     }
@@ -182,9 +184,38 @@ def cmd_version(args: argparse.Namespace) -> int:
         _print_json(payload)
     else:
         sys.stdout.write(
-            "SafeGit %s (python %s, %s)\n" % (payload["version"], payload["python"], payload["git"])
+            "SafeGit %s (%s, python %s, %s)\n"
+            % (payload["version"], payload["source"], payload["python"], payload["git"])
         )
     return 0
+
+
+def _install_source() -> str:
+    """Where the running code came from.
+
+    Two builds between releases carry the same version number, so the number alone does
+    not tell which rules are active.  pip records the commit of a git install (PEP 610).
+    """
+    package_dir = pathlib.Path(__file__).resolve().parent
+    try:
+        distribution = metadata.distribution(SAFEGIT_PACKAGE_NAME)
+        # Metadata of another copy says nothing about the code that is running.
+        located = pathlib.Path(str(distribution.locate_file(SAFEGIT_PACKAGE_NAME))).resolve()
+        if located != package_dir:
+            return "source tree %s" % package_dir
+        recorded = distribution.read_text("direct_url.json")
+        if recorded is None:
+            return "package index"
+        origin = json.loads(recorded)
+        commit = (origin.get("vcs_info") or {}).get("commit_id")
+        if commit:
+            return "commit %s" % str(commit)[:12]
+        editable = bool((origin.get("dir_info") or {}).get("editable"))
+        return "editable install" if editable else "local file or folder, commit unknown"
+    except metadata.PackageNotFoundError:
+        return "source tree %s" % package_dir
+    except (OSError, ValueError, AttributeError, TypeError):
+        return "unknown"
 
 
 def _git_version(git_executable: str) -> str:
@@ -732,6 +763,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         ),
     )
 
+    add("install_source", "PASS", _install_source())
+
     git_executable = args.git or "git"
     git_ok = gitstate.is_git_executable_available(git_executable)
     add("git_available", "PASS" if git_ok else "FAIL", _git_version(git_executable))
@@ -785,12 +818,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     broken_hook = os.name == "nt" and any(
         _INSTALLED_CLAUDE_HOOK in command and "\\" in command for command in claude_hooks
     )
+    masked_hook = any(_hides_exit_code(command) for command in claude_hooks)
     add(
         "claude_hook",
-        "PASS" if claude_hooks and not broken_hook else "WARN",
+        "PASS" if claude_hooks and not broken_hook and not masked_hook else "WARN",
         "hook command has backslash paths, which Git Bash cannot run; "
         "run 'safegit install claude --write' again"
         if broken_hook
+        else "the hook command continues after SafeGit (for example '|| true'), so its exit "
+        "code can be lost and a crash would not block; end the command with SafeGit"
+        if masked_hook
         else str(claude_settings)
         if claude_settings.is_file()
         else "no project .claude/settings.json",
@@ -954,6 +991,9 @@ def cmd_install(args: argparse.Namespace) -> int:
 
 _CLAUDE_HOOK = re.compile(r"(?i)\bsafegit(?:\.exe)?[\"']?\s+hook\s+claude\b")
 _INSTALLED_CLAUDE_HOOK = "-m safegit hook claude"
+_QUOTED_TEXT = re.compile(r"'[^']*'|\"(?:\\\\.|[^\"\\\\])*\"")
+_REDIRECTION = re.compile(r"&>>?|\d*>&\d")
+_PASSES_EXIT_CODE = re.compile(r"\s*;\s*exit\s+\$(?:\?|LASTEXITCODE)\s*$", re.IGNORECASE)
 _PLAIN_LAUNCHER = re.compile(r'\s*(?:"[^"]+"|[^\s"]+)\s+(?:-P\s+)?')
 
 
@@ -965,6 +1005,20 @@ def _claude_hook_commands(settings_path: pathlib.Path) -> list[str]:
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return []
     return [command for command in commands if _CLAUDE_HOOK.search(command)]
+
+
+def _hides_exit_code(command: str) -> bool:
+    """True when something after the guard can replace its exit code.
+
+    ``&&`` keeps a failure and a redirection does not change the code, so both are fine.
+    """
+    match = _CLAUDE_HOOK.search(command)
+    if match is None:
+        return False
+    rest = _QUOTED_TEXT.sub("Q", command[match.end() :])
+    rest = _REDIRECTION.sub(" ", rest).rstrip()
+    rest = _PASSES_EXIT_CODE.sub("", rest)
+    return bool(re.search(r"[;|\r\n]|(?<!&)&(?!&)", rest))
 
 
 def _python_launcher_argv() -> list[str]:

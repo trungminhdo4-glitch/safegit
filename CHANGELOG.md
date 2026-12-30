@@ -30,6 +30,11 @@ Found by using the published 0.1.0 package as an outside user.
   in its command, for example in a path, and `safegit doctor` reported PASS. Both now
   look for the SafeGit hook itself.
 * Installing again adds `"onFailure": "block"` to a SafeGit hook that lacks it.
+* `safegit doctor` reported PASS for a Claude hook whose command goes on after SafeGit
+  (`... || true`, `; true`, `| cat`), which can lose the blocking exit code. It warns now.
+* `safegit version` and `safegit doctor` show where the running code came from, with the
+  commit of a git install. Builds between two releases share one version number, so the
+  number alone did not tell which rules were active.
 
 ### Fixed
 
