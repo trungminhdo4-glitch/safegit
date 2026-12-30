@@ -13,6 +13,8 @@ import sys
 import time
 from importlib import metadata
 from typing import Any
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from . import (
     __version__,
@@ -38,6 +40,8 @@ from .verdicts import (
 SUPPORTED_PYTHON = (3, 9)
 CLAUDE_HOOK_MATCHER = "Bash|PowerShell|Write|Edit|NotebookEdit|MultiEdit|Task|mcp__.*"
 CLAUDE_HOOK_TIMEOUT_SECONDS = 15
+# SafeGit itself may spend this long probing git before it blocks.
+CLAUDE_HOOK_MINIMUM_SECONDS = gitstate.DEFAULT_BUDGET_SECONDS
 SAFEGIT_PACKAGE_NAME = "safegit"
 _SHELL_METACHARACTERS = set("&|<>^%\"`$'")
 _ISOLATED_PYTHON = sys.version_info >= (3, 11)
@@ -190,31 +194,36 @@ def cmd_version(args: argparse.Namespace) -> int:
     return 0
 
 
-def _install_source() -> str:
+def _install_source(show_path: bool = False) -> str:
     """Where the running code came from.
 
     Two builds between releases carry the same version number, so the number alone does
     not tell which rules are active.  pip records the commit of a git install (PEP 610).
+    This is information only: whatever goes wrong here must not stop ``doctor``.
     """
-    package_dir = pathlib.Path(__file__).resolve().parent
     try:
-        distribution = metadata.distribution(SAFEGIT_PACKAGE_NAME)
+        package_dir = pathlib.Path(__file__).resolve().parent
+        tree = "source tree %s" % package_dir if show_path else "source tree"
+        try:
+            distribution = metadata.distribution(SAFEGIT_PACKAGE_NAME)
+        except metadata.PackageNotFoundError:
+            return tree
+        origin = json.loads(distribution.read_text("direct_url.json") or "{}")
+        if (origin.get("dir_info") or {}).get("editable") is True:
+            # An editable install runs from the folder it was made from.
+            folder = pathlib.Path(url2pathname(urlsplit(origin["url"]).path)).resolve()
+            return "editable install" if folder in package_dir.parents else tree
         # Metadata of another copy says nothing about the code that is running.
         located = pathlib.Path(str(distribution.locate_file(SAFEGIT_PACKAGE_NAME))).resolve()
         if located != package_dir:
-            return "source tree %s" % package_dir
-        recorded = distribution.read_text("direct_url.json")
-        if recorded is None:
-            return "package index"
-        origin = json.loads(recorded)
-        commit = (origin.get("vcs_info") or {}).get("commit_id")
-        if commit:
-            return "commit %s" % str(commit)[:12]
-        editable = bool((origin.get("dir_info") or {}).get("editable"))
-        return "editable install" if editable else "local file or folder, commit unknown"
-    except metadata.PackageNotFoundError:
-        return "source tree %s" % package_dir
-    except (OSError, ValueError, AttributeError, TypeError):
+            return tree
+        commit = str((origin.get("vcs_info") or {}).get("commit_id") or "")
+        if re.fullmatch(r"[0-9a-f]{7,64}", commit):
+            return "commit %s" % commit[:12]
+        if "archive_info" in origin:
+            return "archive, commit not recorded"
+        return "commit not recorded"
+    except Exception:  # noqa: BLE001
         return "unknown"
 
 
@@ -763,7 +772,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         ),
     )
 
-    add("install_source", "PASS", _install_source())
+    add("install_source", "PASS", _install_source(show_path=True))
 
     git_executable = args.git or "git"
     git_ok = gitstate.is_git_executable_available(git_executable)
@@ -814,23 +823,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     claude_settings = pathlib.Path(cwd) / ".claude" / "settings.json"
     opencode_plugin = pathlib.Path(cwd).joinpath(*OPENCODE_PLUGIN_DIR, "safegit.js")
-    claude_hooks = _claude_hook_commands(claude_settings)
-    broken_hook = os.name == "nt" and any(
-        _INSTALLED_CLAUDE_HOOK in command and "\\" in command for command in claude_hooks
-    )
-    masked_hook = any(_hides_exit_code(command) for command in claude_hooks)
+    found, problem = _check_claude_hooks(claude_settings)
     add(
         "claude_hook",
-        "PASS" if claude_hooks and not broken_hook and not masked_hook else "WARN",
-        "hook command has backslash paths, which Git Bash cannot run; "
-        "run 'safegit install claude --write' again"
-        if broken_hook
-        else "the hook command continues after SafeGit (for example '|| true'), so its exit "
-        "code can be lost and a crash would not block; end the command with SafeGit"
-        if masked_hook
-        else str(claude_settings)
-        if claude_settings.is_file()
-        else "no project .claude/settings.json",
+        "PASS" if found and not problem else "WARN",
+        problem
+        or (
+            str(claude_settings)
+            if claude_settings.is_file()
+            else "no project .claude/settings.json"
+        ),
     )
     add(
         "opencode_plugin",
@@ -991,34 +993,105 @@ def cmd_install(args: argparse.Namespace) -> int:
 
 _CLAUDE_HOOK = re.compile(r"(?i)\bsafegit(?:\.exe)?[\"']?\s+hook\s+claude\b")
 _INSTALLED_CLAUDE_HOOK = "-m safegit hook claude"
-_QUOTED_TEXT = re.compile(r"'[^']*'|\"(?:\\\\.|[^\"\\\\])*\"")
-_REDIRECTION = re.compile(r"&>>?|\d*>&\d")
-_PASSES_EXIT_CODE = re.compile(r"\s*;\s*exit\s+\$(?:\?|LASTEXITCODE)\s*$", re.IGNORECASE)
+# The forms of a hook command that doctor can vouch for: nothing in front of SafeGit but a
+# change of folder and variables, nothing behind it that could replace its exit code.
+_SHELL_WORD = r"""(?: "(?:\\.|[^"\\`$]|\$(?!\())*" | '[^']*' | [^\s"'`;&|<>(){}\#$] | \$(?!\() )+"""
+_CLAUDE_HOOK_START = re.compile(
+    r"""(?ix) \s*
+    (?: cd _+ {word} _* (?: && | ; ) _* )?
+    (?: & _+ )?
+    (?: (?: exec | command | env | uv _+ run | poetry _+ run ) _+ )*
+    (?: [a-z\d]+ (?: \x5f [a-z\d]+ )* = (?: {word} )? _+ )*
+    (?: (?P<program> {word} ) _+ (?: -[a-z]+ _+ )* -m _+ safegit
+      | (?P<script> (?: {word} [/\\] )? safegit (?: \.exe )? | "[^"`]*[/\\]safegit (?: \.exe )? " ) )
+    _+ hook _+ claude (?= \s | [;&|] | $ )""".replace("_", "[ \\t]").replace("{word}", _SHELL_WORD)
+)
+_CLAUDE_HOOK_END = re.compile(
+    r"""(?isx)
+    (?: _+ {word} (?! [<>] ) | (?: _+ \d )? _* (?: >&\d | (?: &> | >>? ) _* {word} ) )*
+    (?: _* && [^;|&\r\n`()]* )?
+    (?: _* \|\| _* exit _+ 2 )?
+    (?: _* ; _* exit _+ \$ {status} )?
+    \s*""".replace("_", "[ \\t]")
+    .replace("{word}", _SHELL_WORD)
+    # In PowerShell $? is only true or false, so "exit $?" loses the code there.
+    .replace("{status}", "LASTEXITCODE" if os.name == "nt" else r"(?: \? | LASTEXITCODE )")
+)
 _PLAIN_LAUNCHER = re.compile(r'\s*(?:"[^"]+"|[^\s"]+)\s+(?:-P\s+)?')
+_PYTHON_NAME = re.compile(r"(?i)(?:python|pypy|py)[\d.]*w?(?:\.exe)?")
 
 
-def _claude_hook_commands(settings_path: pathlib.Path) -> list[str]:
-    """The SafeGit commands in a settings file, not every path that mentions the name."""
-    try:
-        entries = json.loads(settings_path.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
-        commands = [str(hook.get("command", "")) for entry in entries for hook in entry["hooks"]]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return []
-    return [command for command in commands if _CLAUDE_HOOK.search(command)]
+def _check_claude_hooks(settings_path: pathlib.Path) -> tuple[bool, str]:
+    """Whether the settings file has a SafeGit hook, and what keeps it from blocking.
 
-
-def _hides_exit_code(command: str) -> bool:
-    """True when something after the guard can replace its exit code.
-
-    ``&&`` keeps a failure and a redirection does not change the code, so both are fine.
+    This only reads the file.  The commands come from the project, so running one to
+    try it out would let a repository start programs through ``safegit doctor``.
     """
-    match = _CLAUDE_HOOK.search(command)
-    if match is None:
+    try:
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        hooks = [
+            (entry.get("matcher"), hook)
+            for entry in settings["hooks"]["PreToolUse"]
+            for hook in entry["hooks"]
+            if _CLAUDE_HOOK.search(str(hook.get("command", "")))
+        ]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False, ""
+    if hooks and settings.get("disableAllHooks") is True:
+        return True, "'disableAllHooks' is set in %s, so no hook runs" % settings_path
+    problems = (_claude_hook_problem(matcher, hook) for matcher, hook in hooks)
+    return bool(hooks), next((problem for problem in problems if problem), "")
+
+
+def _claude_hook_problem(matcher: Any, hook: dict[str, Any]) -> str:
+    command = str(hook.get("command", ""))
+    unquoted = re.sub(r'"[^"]*"', "", command)
+    if os.name == "nt" and _INSTALLED_CLAUDE_HOOK in command and "\\" in unquoted:
+        return (
+            "hook command has backslash paths, which Git Bash cannot run; "
+            "run 'safegit install claude --write' again"
+        )
+    start = _CLAUDE_HOOK_START.match(command)
+    named = (start.group("program") or "python").strip("\"'") if start else ""
+    if start is None or not (
+        named == sys.executable.replace("\\", "/")
+        or _PYTHON_NAME.fullmatch(re.split(r"[/\\]", named)[-1])
+    ):
+        return (
+            "cannot confirm that the hook command really starts SafeGit; "
+            "run 'safegit install claude --write' to add a plain one"
+        )
+    program = (start.group("program") or start.group("script")).strip("\"'")
+    # On Windows a path such as /usr/bin/python3 belongs to Git Bash and cannot be checked.
+    absolute = r"[A-Za-z]:[/\\\\]" if os.name == "nt" else r"/"
+    if re.match(absolute, program) and not os.path.exists(program):
+        return (
+            "the hook starts a program that does not exist: %s; "
+            "run 'safegit install claude --write' again" % program
+        )
+    if _CLAUDE_HOOK_END.fullmatch(command, start.end()) is None:
+        return (
+            "cannot confirm that SafeGit's exit code survives the rest of the hook command "
+            "('|| true' loses it, '|| exit 2' keeps it); a crash might not block"
+        )
+    if not _matcher_covers(matcher, "Bash"):
+        return "the hook does not cover the Bash tool (matcher %r)" % (matcher,)
+    seconds = hook.get("timeout")
+    if isinstance(seconds, (int, float)) and seconds <= CLAUDE_HOOK_MINIMUM_SECONDS:
+        return "the hook timeout of %s s is shorter than SafeGit may need; use %d" % (
+            seconds,
+            CLAUDE_HOOK_TIMEOUT_SECONDS,
+        )
+    return ""
+
+
+def _matcher_covers(matcher: Any, tool: str) -> bool:
+    if matcher in (None, "", "*"):
+        return True
+    try:
+        return re.fullmatch(str(matcher), tool) is not None
+    except re.error:
         return False
-    rest = _QUOTED_TEXT.sub("Q", command[match.end() :])
-    rest = _REDIRECTION.sub(" ", rest).rstrip()
-    rest = _PASSES_EXIT_CODE.sub("", rest)
-    return bool(re.search(r"[;|\r\n]|(?<!&)&(?!&)", rest))
 
 
 def _python_launcher_argv() -> list[str]:

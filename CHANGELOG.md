@@ -30,11 +30,15 @@ Found by using the published 0.1.0 package as an outside user.
   in its command, for example in a path, and `safegit doctor` reported PASS. Both now
   look for the SafeGit hook itself.
 * Installing again adds `"onFailure": "block"` to a SafeGit hook that lacks it.
-* `safegit doctor` reported PASS for a Claude hook whose command goes on after SafeGit
-  (`... || true`, `; true`, `| cat`), which can lose the blocking exit code. It warns now.
+* `safegit doctor` reported PASS for Claude hooks that cannot block: a command that only
+  mentions SafeGit (`echo ...`), goes on after it (`... || true`, `| cat`) or hides it
+  (`! ...`, `$(...)`), a Python that no longer exists, a matcher without `Bash`,
+  `disableAllHooks`, and a timeout shorter than SafeGit's own budget. It now reports PASS
+  only for command forms it can vouch for and warns otherwise. `|| exit 2` is fine.
 * `safegit version` and `safegit doctor` show where the running code came from, with the
   commit of a git install. Builds between two releases share one version number, so the
-  number alone did not tell which rules were active.
+  number alone did not tell which rules were active. Other installs say that the commit
+  was not recorded. Only `doctor` prints the folder of a source tree.
 
 ### Fixed
 
