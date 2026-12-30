@@ -281,22 +281,6 @@ receipts, the audit log and the full test suite. SafeGit is MIT-licensed and
 there is no feature that is withheld to be sold separately. Free does not mean
 reduced safety.
 
-## What does the €5 Developer Kit add?
-
-Convenience, not protection. The kit is a separate download that contains the
-configuration a team usually writes by hand:
-
-* ready-to-use hook configurations for Claude Code and OpenCode (project and
-  strict variants),
-* four additional policy profiles for common repository shapes,
-* a commit-preflight template with a declared staging scope,
-* GitHub Actions examples (preflight gate, protected-branch guard),
-* install/verify scripts and a compatibility matrix,
-* troubleshooting, recovery and update procedures.
-
-It contains no security fix and no enforcement logic that the free version
-lacks. It is not part of this repository.
-
 ## Security
 
 Do not open a public issue for a vulnerability. See
