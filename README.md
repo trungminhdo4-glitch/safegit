@@ -149,7 +149,7 @@ safegit selftest          # verify the built-in rule expectations
 Run without installing (from a checkout):
 
 ```bash
-python -m safegit check --command "git status"
+PYTHONPATH=src python -m safegit check --command "git status"
 ```
 
 See [`docs/INSTALLATION.md`](docs/INSTALLATION.md) for the full procedure
@@ -172,7 +172,7 @@ Claude Code blocks a tool call on exit 2 and shows the reason to the model.
 Verify the wiring:
 
 ```bash
-python -m safegit doctor
+safegit doctor
 printf '%s' '{"tool_name":"Bash","tool_input":{"command":"git status"},"cwd":"."}' | safegit hook claude
 ```
 

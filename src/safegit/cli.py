@@ -781,10 +781,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     claude_settings = pathlib.Path(cwd) / ".claude" / "settings.json"
     opencode_plugin = pathlib.Path(cwd).joinpath(*OPENCODE_PLUGIN_DIR, "safegit.js")
-    broken_hook = os.name == "nt" and _claude_hook_has_backslash(claude_settings)
+    claude_hooks = _claude_hook_commands(claude_settings)
+    broken_hook = os.name == "nt" and any(
+        _INSTALLED_CLAUDE_HOOK in command and "\\" in command for command in claude_hooks
+    )
     add(
         "claude_hook",
-        "PASS" if _file_mentions(claude_settings, "safegit") and not broken_hook else "WARN",
+        "PASS" if claude_hooks and not broken_hook else "WARN",
         "hook command has backslash paths, which Git Bash cannot run; "
         "run 'safegit install claude --write' again"
         if broken_hook
@@ -838,15 +841,6 @@ def _is_writable(path: pathlib.Path) -> bool:
             return False
         probe = probe.parent
     return os.access(probe, os.W_OK)
-
-
-def _file_mentions(path: pathlib.Path, needle: str) -> bool:
-    if not path.is_file():
-        return False
-    try:
-        return needle in path.read_text(encoding="utf-8", errors="replace").lower()
-    except OSError:
-        return False
 
 
 _EXPECTATIONS: tuple[tuple[str, str, str], ...] = (
@@ -958,13 +952,19 @@ def cmd_install(args: argparse.Namespace) -> int:
     return _fail("unknown integration: %s" % host, EXIT_USAGE)
 
 
-def _claude_hook_has_backslash(settings_path: pathlib.Path) -> bool:
+_CLAUDE_HOOK = re.compile(r"(?i)\bsafegit(?:\.exe)?[\"']?\s+hook\s+claude\b")
+_INSTALLED_CLAUDE_HOOK = "-m safegit hook claude"
+_PLAIN_LAUNCHER = re.compile(r'\s*(?:"[^"]+"|[^\s"]+)\s+(?:-P\s+)?')
+
+
+def _claude_hook_commands(settings_path: pathlib.Path) -> list[str]:
+    """The SafeGit commands in a settings file, not every path that mentions the name."""
     try:
         entries = json.loads(settings_path.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
         commands = [str(hook.get("command", "")) for entry in entries for hook in entry["hooks"]]
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return False
-    return any("-m safegit hook claude" in command and "\\" in command for command in commands)
+        return []
+    return [command for command in commands if _CLAUDE_HOOK.search(command)]
 
 
 def _python_launcher_argv() -> list[str]:
@@ -1112,10 +1112,18 @@ def _merge_claude_settings(existing: dict[str, Any], addition: dict[str, Any]) -
     for entry in pre:
         if isinstance(entry, dict):
             for hook in entry.get("hooks", []) or []:
-                if isinstance(hook, dict) and "safegit" in str(hook.get("command", "")):
-                    # Earlier versions wrote backslash paths, which Git Bash cannot run.
-                    if os.name == "nt" and "-m safegit hook claude" in hook["command"]:
-                        hook["command"] = hook["command"].replace("\\", "/")
+                if isinstance(hook, dict) and _CLAUDE_HOOK.search(str(hook.get("command", ""))):
+                    launcher, installed, pinned = hook["command"].partition(_INSTALLED_CLAUDE_HOOK)
+                    if installed:
+                        # Earlier versions wrote backslash paths, which Git Bash cannot run.
+                        if os.name == "nt":
+                            launcher = launcher.replace("\\", "/")
+                            pinned = pinned.replace("\\", "/")
+                        hook["command"] = launcher + installed + pinned
+                        if _PLAIN_LAUNCHER.fullmatch(launcher):
+                            # The interpreter may have moved; the pinned policy stays.
+                            hook["command"] = _hook_command_prefix() + " hook claude" + pinned
+                        hook.setdefault("onFailure", "block")
                     return merged
     pre.extend(addition["hooks"]["PreToolUse"])
     return merged

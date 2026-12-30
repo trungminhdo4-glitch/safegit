@@ -36,7 +36,9 @@ hidden in a footnote of the README.
 6. **Opaque indirection is reported, not understood.** `./deploy.sh`, `make
    release`, `npm test`, a `pip` script or an MCP tool that performs git
    operations internally is out of scope. An interpreter that is given a file
-   (`python run.py`) escalates to `UNKNOWN`. SafeGit does not read scripts to
+   (`python run.py`, also `python -m pytest`, `node --test`) escalates to
+   `UNKNOWN`, which blocks the call in hook mode; `pytest` or `npm test` run as
+   programs of their own are not judged. SafeGit does not read scripts to
    find out what they do: reading was tried and rejected in review, because
    loaders, globs, imports and generated code run text that was not read.
 7. **Shell semantics are approximated.** The tokeniser handles quoting,
@@ -61,6 +63,11 @@ hidden in a footnote of the README.
    when `.claude/settings.json` differs needs the owner). Trees are compared with
    `git diff-tree`, which touches no index and runs no hook; a partial clone may
    still fetch objects on git versions that ignore `GIT_NO_LAZY_FETCH`.
+7e. **Text in a here-document is read as commands too.** `cat > notes.md <<'EOF'`
+   with a line `git reset --hard` in it is denied although it only writes text.
+7f. **`xargs git ...` gets arguments the text does not show.** Where they could
+   change the verdict (`xargs git reset`, `xargs git push`) the call escalates;
+   `xargs git reset --` and `xargs git branch -d` do not.
 8. **Aliases and functions.** `alias gs='git status'` or a shell function
    named `git` is not resolved from a command string. A command invoked
    through an alias is not recognised as git.

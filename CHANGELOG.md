@@ -4,6 +4,43 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+Found by using the published 0.1.0 package as an outside user.
+
+### Security
+
+* `env -S 'git reset --hard'` (also `--split-string`, `-vS`), `wsl git ...`,
+  `su -c '...'` and `script -c '...'` were allowed: the command inside was not read.
+* `xargs git`, `xargs git reset`, `xargs git stash`, `xargs git push` and similar
+  were judged without the arguments that arrive on stdin, for example
+  `echo --hard | xargs git reset`. They escalate now. A second prefix after `xargs`
+  (`xargs sudo git reset --hard`) hid the command completely.
+* `git -c clean.requireForce=false clean -d` was allowed as "does nothing without
+  --force" and deletes untracked files. `GIT_CONFIG_PARAMETERS` in front of a git
+  command is treated like `GIT_CONFIG_COUNT`.
+* `HUSKY=0 bash -c 'git commit ...'`, `export HUSKY=0; git commit ...` and
+  `$env:HUSKY='0'; git commit ...` were allowed, unlike `HUSKY=0 git commit`. The same
+  holds for `GIT_*` variables that redirect git.
+* `git push --prune` deletes remote branches and is judged like `--delete`.
+* `safegit install claude` added nothing when any other hook had "safegit" somewhere
+  in its command, for example in a path, and `safegit doctor` reported PASS. Both now
+  look for the SafeGit hook itself.
+* Installing again adds `"onFailure": "block"` to a SafeGit hook that lacks it.
+
+### Fixed
+
+* `xargs` without a command (`ls | xargs`) sent the hook into an endless loop until
+  the host stopped it.
+* `git branch --show-current` was blocked as an unknown option, like some other
+  options of `branch`, `tag`, `worktree`, `switch` and `checkout` that change nothing
+  about the verdict (`--no-color`, `--no-merged`, `--no-checkout`, `--progress`, ...).
+* `git symbolic-ref HEAD` with a single name only reads and is allowed.
+* Installing again after the Python installation moved kept the dead path.
+* The uninstall instructions told you to run the installer. The commands for a source
+  checkout lacked `PYTHONPATH=src`, and `python -m safegit doctor` does not work after
+  `pipx install`.
+
 ## 0.1.0 - 2026-12-30
 
 First public release. This section lists what changed since the release candidate

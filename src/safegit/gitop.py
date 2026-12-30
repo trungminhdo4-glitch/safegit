@@ -414,7 +414,13 @@ _KNOWN_LONG_OPTIONS: dict[str, frozenset[str]] = {
             "--quiet",
             "--sort",
             "--color",
+            "--no-color",
             "--column",
+            "--no-column",
+            "--no-contains",
+            "--ignore-case",
+            "--abbrev",
+            "--show-current",
             "--edit-description",
         }
     ),
@@ -455,6 +461,7 @@ _KNOWN_LONG_OPTIONS: dict[str, frozenset[str]] = {
             "--merge",
             "--orphan",
             "--track",
+            "--no-track",
             "--guess",
             "--no-guess",
             "--quiet",
@@ -474,6 +481,8 @@ _KNOWN_LONG_OPTIONS: dict[str, frozenset[str]] = {
             "--guess",
             "--no-guess",
             "--quiet",
+            "--progress",
+            "--no-progress",
             "--recurse-submodules",
             "--overlay",
             "--no-overlay",
@@ -515,6 +524,10 @@ _KNOWN_LONG_OPTIONS: dict[str, frozenset[str]] = {
             "--verbose",
             "--track",
             "--no-track",
+            "--checkout",
+            "--no-checkout",
+            "--guess-remote",
+            "--no-guess-remote",
             "--lock",
             "--reason",
         }
@@ -541,8 +554,11 @@ _KNOWN_LONG_OPTIONS: dict[str, frozenset[str]] = {
             "--sign",
             "--verify",
             "--contains",
+            "--no-contains",
             "--merged",
+            "--no-merged",
             "--points-at",
+            "--column",
             "--sort",
             "--format",
             "--no-verify",
@@ -878,7 +894,9 @@ def resolve_invocations(parsed: shellparse.ParseResult) -> list[GitInvocation]:
             continue
         rest, extra = _split_global_options(list(command.argv[1:]))
         if not rest:
-            continue
+            if not command.stdin_args:
+                continue
+            rest = [_STDIN_ARGUMENTS]
         dynamic = list(command.dynamic) or [False] * len(command.argv)
         cwd_indices: list[int] = extra["cwd_indices"]  # type: ignore[assignment]
         invocations.append(
@@ -891,7 +909,12 @@ def resolve_invocations(parsed: shellparse.ParseResult) -> list[GitInvocation]:
                 env_assignments=command.env_assignments,
                 raw=command.raw,
                 nested_depth=command.nested_depth,
-                dynamic_args=_dynamic_args(command.argv, dynamic, rest),
+                dynamic_args=_dynamic_args(command.argv, dynamic, rest)
+                + (
+                    (_STDIN_ARGUMENTS,)
+                    if command.stdin_args and _shaped_by_stdin(_expand_long_options(rest))
+                    else ()
+                ),
                 cwd_is_dynamic=any(
                     dynamic[idx + 1] for idx in cwd_indices if idx + 1 < len(dynamic)
                 ),
@@ -901,6 +924,33 @@ def resolve_invocations(parsed: shellparse.ParseResult) -> list[GitInvocation]:
             )
         )
     return invocations
+
+
+_STDIN_ARGUMENTS = "<arguments from xargs>"
+
+
+def _shaped_by_stdin(tokens: list[str]) -> bool:
+    """True when arguments that ``xargs`` appends can turn a harmless command harmful.
+
+    ``xargs git add`` only gets more paths.  ``xargs git reset`` may get ``--hard``,
+    ``xargs git stash`` may get ``clear``.
+    """
+    subcommand = tokens[0]
+    if subcommand == "stash":
+        return len(tokens) == 1
+    if subcommand == "reset":
+        return "--" not in tokens  # after it only paths follow: they are unstaged
+    if subcommand == "branch":
+        flags, _ = _parse_flags(tokens[1:], subcommand)
+        return not _flag_present(flags, "-d", "--delete")
+    return subcommand in (
+        _STDIN_ARGUMENTS,
+        "checkout",
+        "clean",
+        "push",
+        "switch",
+        "symbolic-ref",
+    )
 
 
 # Subcommands whose -m/--message value is free text: a variable there
@@ -1137,6 +1187,17 @@ def _overwritten_by_fetch(
     return found
 
 
+def _force_not_required(invocation: GitInvocation) -> bool:
+    """``git -c clean.requireForce=false clean`` deletes without ``--force``."""
+    if any(key.lower() == "clean.requireforce" for key, _ in invocation.config_env_overrides):
+        return True
+    return any(
+        key.lower() == "clean.requireforce"
+        and value.strip().lower() not in ("true", "yes", "on", "1")
+        for key, value in invocation.config_overrides
+    )
+
+
 def classify_all(invocation: GitInvocation) -> list[GitOp]:
     """Classify one git invocation into every matching operation rule."""
     tokens = list(invocation.tokens)
@@ -1239,6 +1300,7 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             add(RULE_HOOK_BYPASS, detail="env %s=%s" % (key, value))
         if upper.startswith("GIT_CONFIG_KEY_") or upper in (
             "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
             "GIT_DIR",
             "GIT_WORK_TREE",
             "GIT_COMMON_DIR",
@@ -1283,7 +1345,7 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
     elif subcommand == "clean":
         if _is_dry_run(tokens[1:], flags):
             add(RULE_NON_DESTRUCTIVE, detail="clean --dry-run only previews")
-        elif _flag_present(flags, "-f", "--force"):
+        elif _flag_present(flags, "-f", "--force") or _force_not_required(invocation):
             add(
                 RULE_CLEAN_FORCE,
                 detail="clean removes untracked files permanently",
@@ -1298,7 +1360,7 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             add(
                 RULE_NON_DESTRUCTIVE, detail="push --dry-run does not change the remote"
             )
-        elif _flag_present(flags, "-d", "--delete") or any(
+        elif _flag_present(flags, "-d", "--delete", "--prune") or any(
             r.lstrip("+").startswith(":") for r in refspecs
         ):
             add(
@@ -1605,6 +1667,13 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
             detail="update-ref --stdin reads arbitrary ref mutations from stdin",
             ambiguity="stdin_ref_mutations",
         )
+
+    elif (
+        subcommand == "symbolic-ref"
+        and len(positionals) == 1
+        and flags <= {"-q", "--quiet", "--short"}
+    ):
+        add(RULE_NON_DESTRUCTIVE, detail="symbolic-ref with one name only reads it")
 
     elif subcommand in ("update-ref", "symbolic-ref", "pack-refs", "update-index"):
         add(RULE_REF_WRITE, detail="writes git refs or the index")

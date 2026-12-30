@@ -148,6 +148,8 @@ class ParsedCommand:
     pipeline: int = 0
     # Here-document bodies this command reads.
     heredocs: tuple[str, ...] = ()
+    # Run by xargs: more arguments arrive on stdin than the text shows.
+    stdin_args: bool = False
 
     @property
     def program(self) -> str:
@@ -397,9 +399,9 @@ def strip_wrappers(tokens: list[str]) -> tuple[list[str], list[tuple[str, str]]]
         head = basename(result[0])
         if head in ("xargs",):
             consumed, nested = _strip_xargs(args=result)
-            if nested:
-                return nested, assignments
-            result = consumed
+            result = nested or consumed
+            if not nested:
+                return result, assignments
             changed = True
             continue
         if head in _TRANSPARENT_PREFIXES:
@@ -433,6 +435,11 @@ def strip_wrappers(tokens: list[str]) -> tuple[list[str], list[tuple[str, str]]]
             result = result[1:]
             changed = True
     return result, assignments
+
+
+def runs_under_xargs(raw: list[str], tokens: list[str]) -> bool:
+    """True when ``xargs`` is among the prefixes stripped from ``raw``."""
+    return any(basename(token) == "xargs" for token in raw[: len(raw) - len(tokens)])
 
 
 def _strip_timeout_prefix(tokens: list[str], head: str) -> list[str]:
@@ -925,6 +932,7 @@ def parse(command: str, dialect: str = DIALECT_BASH) -> ParseResult:
                 from_substitution=from_sub,
                 env_assignments=tuple(assignments),
                 dynamic=tuple(dynamic),
+                stdin_args=runs_under_xargs(raw, tokens),
             )
             head = basename(tokens[0])
             if head in _INTERPRETER_PROGRAMS:
