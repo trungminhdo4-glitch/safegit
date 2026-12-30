@@ -139,10 +139,12 @@ See [`docs/KNOWN_LIMITATIONS.md`](docs/KNOWN_LIMITATIONS.md) and
 Requires Python 3.9+ and `git` on `PATH`. No third-party packages.
 
 ```bash
-pipx install .            # or: pip install .
+pipx install https://github.com/trungminhdo4-glitch/safegit/releases/download/v0.1.0/safegit-0.1.0-py3-none-any.whl
 safegit doctor            # check the installation
 safegit selftest          # verify the built-in rule expectations
 ```
+
+`pip install` accepts the same address. From a checkout, use `pipx install .`.
 
 Run without installing (from a checkout):
 
@@ -151,7 +153,7 @@ python -m safegit check --command "git status"
 ```
 
 See [`docs/INSTALLATION.md`](docs/INSTALLATION.md) for the full procedure
-including Windows specifics and the release-candidate wheel.
+including Windows specifics.
 
 ## Integrate with your coding agent
 
@@ -293,7 +295,7 @@ configuration a team usually writes by hand:
 * troubleshooting, recovery and update procedures.
 
 It contains no security fix and no enforcement logic that the free version
-lacks. See `_owner/DEVELOPER_KIT.md` in the release candidate.
+lacks. It is not part of this repository.
 
 ## Security
 
