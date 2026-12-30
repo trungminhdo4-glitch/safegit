@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -780,10 +781,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     claude_settings = pathlib.Path(cwd) / ".claude" / "settings.json"
     opencode_plugin = pathlib.Path(cwd).joinpath(*OPENCODE_PLUGIN_DIR, "safegit.js")
+    broken_hook = os.name == "nt" and _claude_hook_has_backslash(claude_settings)
     add(
         "claude_hook",
-        "PASS" if _file_mentions(claude_settings, "safegit") else "WARN",
-        str(claude_settings) if claude_settings.is_file() else "no project .claude/settings.json",
+        "PASS" if _file_mentions(claude_settings, "safegit") and not broken_hook else "WARN",
+        "hook command has backslash paths, which Git Bash cannot run; "
+        "run 'safegit install claude --write' again"
+        if broken_hook
+        else str(claude_settings)
+        if claude_settings.is_file()
+        else "no project .claude/settings.json",
     )
     add(
         "opencode_plugin",
@@ -951,6 +958,15 @@ def cmd_install(args: argparse.Namespace) -> int:
     return _fail("unknown integration: %s" % host, EXIT_USAGE)
 
 
+def _claude_hook_has_backslash(settings_path: pathlib.Path) -> bool:
+    try:
+        entries = json.loads(settings_path.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+        commands = [str(hook.get("command", "")) for entry in entries for hook in entry["hooks"]]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+    return any("-m safegit hook claude" in command and "\\" in command for command in commands)
+
+
 def _python_launcher_argv() -> list[str]:
     argv = [sys.executable]
     if _ISOLATED_PYTHON:
@@ -959,14 +975,27 @@ def _python_launcher_argv() -> list[str]:
     return argv
 
 
+def _hook_word(value: str) -> str:
+    """One word of the Claude Code hook command.
+
+    On Windows Claude Code runs the command in Git Bash, or in PowerShell when Git
+    Bash is missing.  Git Bash drops unquoted backslashes, so paths use forward
+    slashes.  Quotes are added only when needed: PowerShell does not run a quoted path.
+    """
+    if os.name == "nt":
+        value = value.replace("\\", "/")
+    if re.fullmatch(r"[A-Za-z0-9_@+=:,./~-]+", value):
+        return value
+    if any(char in value for char in '"$`\\'):
+        raise policy_module.PolicyError("UNSAFE_HOOK_PATH:%s" % value)
+    return '"%s"' % value
+
+
 def _hook_command_prefix() -> str:
     executable = sys.executable
     if any(char in executable for char in _SHELL_METACHARACTERS):
         raise policy_module.PolicyError("UNSAFE_INTERPRETER_PATH:%s" % executable)
-    launcher = " ".join(_python_launcher_argv())
-    if " " in executable:
-        return '"%s" %s' % (executable, " ".join(_python_launcher_argv()[1:]))
-    return launcher
+    return " ".join(_hook_word(word) for word in _python_launcher_argv())
 
 
 def _sh_hook_command_prefix() -> str:
@@ -1013,7 +1042,7 @@ def _install_claude(args: argparse.Namespace, cwd: str) -> int:
     try:
         entry_command = "%s hook claude %s" % (
             _hook_command_prefix(),
-            " ".join(_pinned_args(cwd)),
+            " ".join(_hook_word(word) for word in _pinned_args(cwd)),
         )
     except policy_module.PolicyError as exc:
         return _fail("SafeGit: cannot build a safe hook command (%s)" % exc, EXIT_USAGE)
@@ -1084,6 +1113,9 @@ def _merge_claude_settings(existing: dict[str, Any], addition: dict[str, Any]) -
         if isinstance(entry, dict):
             for hook in entry.get("hooks", []) or []:
                 if isinstance(hook, dict) and "safegit" in str(hook.get("command", "")):
+                    # Earlier versions wrote backslash paths, which Git Bash cannot run.
+                    if os.name == "nt" and "-m safegit hook claude" in hook["command"]:
+                        hook["command"] = hook["command"].replace("\\", "/")
                     return merged
     pre.extend(addition["hooks"]["PreToolUse"])
     return merged

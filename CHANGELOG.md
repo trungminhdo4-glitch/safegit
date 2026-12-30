@@ -8,6 +8,10 @@ this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
+* `safegit install claude` wrote Windows paths with backslashes. Claude Code runs
+  hooks in Git Bash there, so the hook did not start: calls were refused, or on
+  Claude Code before 2.1.295 went through unchecked. Paths now use forward
+  slashes, `safegit doctor` reports an old entry and installing again repairs it.
 * A value attached to a short option is no longer read as more options.
   `git clean -fd -enode_modules` and `git push --force -ono-ci` passed as a dry
   run because of the `n`, and `git commit -mnew` was denied as `--no-verify`.
