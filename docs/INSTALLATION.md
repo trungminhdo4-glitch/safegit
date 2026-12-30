@@ -75,6 +75,10 @@ What the installer does:
 * builds the hook command from the absolute interpreter path plus
   `-P -m safegit` (on Python 3.11+), and pins `--policy <path>` (or
   `--profile default`) and `--approval-store <path>`;
+* on Windows writes these paths with forward slashes, because Claude Code runs
+  hooks in Git Bash. A hook written by an older SafeGit with backslash paths
+  never started there; `doctor` reports it and installing again repairs it.
+  Without Git Bash, an interpreter path with a space does not work;
 * refuses to build a command if the interpreter path contains shell
   metacharacters;
 * defaults to the matcher

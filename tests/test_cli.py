@@ -390,6 +390,64 @@ class InstallTests(CliHarness):
         document = json.loads(settings.read_text(encoding="utf-8"))
         self.assertEqual(len(document["hooks"]["PreToolUse"]), 1)
 
+    def _install_claude(self, root: str) -> pathlib.Path:
+        code, _, err = self.run_cli(["install", "claude", "--dir", root, "--write"])
+        self.assertEqual(code, 0, err)
+        return pathlib.Path(root) / ".claude" / "settings.json"
+
+    def _hook_command(self, settings: pathlib.Path) -> str:
+        document = json.loads(settings.read_text(encoding="utf-8"))
+        return document["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+
+    def test_installed_claude_hook_runs_in_the_shell_claude_code_uses(self) -> None:
+        # Claude Code runs the command with sh, on Windows with Git Bash.  There an
+        # unquoted backslash path never started, so nothing was checked.
+        shell = shutil.which("sh")
+        if os.name == "nt":
+            git = pathlib.Path(shutil.which("git") or "")
+            candidates = [parent / "bin" / "bash.exe" for parent in git.parents]
+            shell = next((str(path) for path in candidates if path.is_file()), None)
+        if not shell or not os.path.isfile(shell):
+            self.skipTest("no POSIX shell")
+        root = os.path.join(self.root, "with space")
+        policy = os.path.join(root, ".safegit", "safegit.policy.json")
+        os.makedirs(os.path.dirname(policy))
+        self.assertEqual(self.run_cli(["policy", "init", "--path", policy])[0], 0)
+        command = self._hook_command(self._install_claude(root))
+        self.assertIn("with space", command)
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(pathlib.Path(__file__).resolve().parents[1] / "src")
+        for git_command, expected in (("git status", 0), ("git push --force", 2)):
+            event = {"tool_name": "Bash", "tool_input": {"command": git_command}, "cwd": root}
+            result = subprocess.run(
+                [shell, "-c", command],
+                input=json.dumps(event),
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env=env,
+            )
+            self.assertEqual(result.returncode, expected, command + result.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "Windows paths")
+    def test_doctor_reports_and_install_repairs_a_backslash_hook(self) -> None:
+        settings = self._install_claude(self.root)
+        document = json.loads(settings.read_text(encoding="utf-8"))
+        hook = document["hooks"]["PreToolUse"][0]["hooks"][0]
+        good = hook["command"]
+        hook["command"] = good.replace("/", "\\")
+        settings.write_text(json.dumps(document), encoding="utf-8")
+
+        def status() -> str:
+            _, out, _ = self.run_cli(["doctor", "--cwd", self.root, "--json"])
+            checks = {c["check"]: c["status"] for c in json.loads(out)["checks"]}
+            return checks["claude_hook"]
+
+        self.assertEqual(status(), "WARN")
+        self._install_claude(self.root)
+        self.assertEqual(self._hook_command(settings), good)
+        self.assertEqual(status(), "PASS")
+
     def test_opencode_install_writes_a_plugin_that_only_shells_out(self) -> None:
         code, _, _ = self.run_cli(["install", "opencode", "--dir", self.root, "--write"])
         self.assertEqual(code, 0)
