@@ -66,8 +66,16 @@ hidden in a footnote of the README.
 7e. **Text in a here-document is read as commands too.** `cat > notes.md <<'EOF'`
    with a line `git reset --hard` in it is denied although it only writes text.
 7f. **`xargs git ...` gets arguments the text does not show.** Where they could
-   change the verdict (`xargs git reset`, `xargs git push`) the call escalates;
-   `xargs git reset --` and `xargs git branch -d` do not.
+   change the verdict (`xargs git reset`, `xargs git push`, `xargs git tag`) the
+   call escalates, also when the input is only a list of files. Two everyday forms
+   stay allowed although hostile input can misuse them: `xargs git branch -d`
+   (`-f` on stdin deletes an unmerged branch) and `xargs git fetch` (`+a:a`
+   overwrites a branch). `xargs sh -c "git reset {}"`, `parallel` and `watch` are
+   not understood.
+7g. **Not every way to wrap a command is known.** `ssh`, `docker run`, `uv run`,
+   `npx -c`, `tmux`, `su -c'...'` without a space and `env env -S '...'` hide the
+   command from SafeGit. `export HUSKY=0` is seen, `declare -x HUSKY=0` is not. Text
+   after more than 30,000 characters is only read by the simpler of two parsers.
 8. **Aliases and functions.** `alias gs='git status'` or a shell function
    named `git` is not resolved from a command string. A command invoked
    through an alias is not recognised as git.

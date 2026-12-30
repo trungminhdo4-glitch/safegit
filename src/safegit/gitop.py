@@ -936,7 +936,7 @@ def _shaped_by_stdin(tokens: list[str]) -> bool:
     ``xargs git stash`` may get ``clear``.
     """
     subcommand = tokens[0]
-    if subcommand == "stash":
+    if subcommand in ("stash", "remote", "reflog"):
         return len(tokens) == 1
     if subcommand == "reset":
         return "--" not in tokens  # after it only paths follow: they are unstaged
@@ -947,9 +947,13 @@ def _shaped_by_stdin(tokens: list[str]) -> bool:
         _STDIN_ARGUMENTS,
         "checkout",
         "clean",
+        "commit",
+        "config",
+        "gc",
         "push",
         "switch",
         "symbolic-ref",
+        "tag",
     )
 
 
@@ -1671,6 +1675,7 @@ def classify_all(invocation: GitInvocation) -> list[GitOp]:
     elif (
         subcommand == "symbolic-ref"
         and len(positionals) == 1
+        and not re.search(r"[{*?\[]", positionals[0])  # may expand to two words
         and flags <= {"-q", "--quiet", "--short"}
     ):
         add(RULE_NON_DESTRUCTIVE, detail="symbolic-ref with one name only reads it")

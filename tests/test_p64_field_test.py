@@ -169,6 +169,40 @@ class CommandTests(unittest.TestCase):
             "git ls-files | xargs env LANG=C git diff --",
         )
 
+    def test_one_word_that_the_shell_expands_is_not_one_name(self) -> None:
+        self.assert_blocked(
+            "git symbolic-ref {HEAD,refs/heads/main}",
+            "git symbolic-ref *",
+            "git symbolic-ref H?AD",
+            "git symbolic-ref $ARGS",
+        )
+
+    def test_xargs_options_with_an_optional_value_do_not_hide_the_command(self) -> None:
+        self.assert_blocked(
+            "echo x | xargs --replace %s" % RESET,
+            "echo x | xargs --max-lines %s" % RESET,
+            "echo x | xargs --eof %s" % RESET,
+            "echo x | xargs --replace=F git checkout HEAD F",
+        )
+
+    def test_xargs_can_turn_these_into_something_else(self) -> None:
+        self.assert_blocked(
+            "echo '-d v1.0' | xargs git tag",
+            "echo --amend | xargs git commit -m x",
+            "echo 'core.hooksPath /dev/null' | xargs git config",
+            "echo 'remove origin' | xargs git remote",
+            "echo 'expire --expire=now --all' | xargs git reflog",
+            "echo --prune=now | xargs git gc",
+        )
+        self.assert_allowed(
+            "git remote | xargs -n1 git remote show",
+            "git remote | xargs -n1 git fetch",
+            "echo HEAD | xargs git reflog show",
+        )
+
+    def test_nested_wrappers_beyond_the_limit_are_not_allowed(self) -> None:
+        self.assert_blocked("wsl wsl wsl wsl wsl wsl %s" % RESET)
+
     def test_hook_switches_reach_the_commands_that_inherit_them(self) -> None:
         self.assert_blocked(
             "HUSKY=0 bash -c 'git commit -m x'",

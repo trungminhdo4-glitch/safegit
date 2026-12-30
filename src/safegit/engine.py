@@ -2711,6 +2711,9 @@ def _added_findings(
         if finding.verdict != ALLOW
     ]
     limitations: list[str] = []
+    if "NESTING_DEPTH_EXCEEDED" in scoped.unknown_reasons:
+        findings.append(_parse_finding(["NESTING_DEPTH_EXCEEDED"], command))
+        limitations.append("NESTING_DEPTH_EXCEEDED")
     effects: dict[str, sequence.Effects] = {}
     invocations = gitop.resolve_invocations(scoped)
     if [_identity(item) for item in invocations] == [

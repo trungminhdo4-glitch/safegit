@@ -14,8 +14,11 @@ Found by using the published 0.1.0 package as an outside user.
   `su -c '...'` and `script -c '...'` were allowed: the command inside was not read.
 * `xargs git`, `xargs git reset`, `xargs git stash`, `xargs git push` and similar
   were judged without the arguments that arrive on stdin, for example
-  `echo --hard | xargs git reset`. They escalate now. A second prefix after `xargs`
-  (`xargs sudo git reset --hard`) hid the command completely.
+  `echo --hard | xargs git reset`. They escalate now; `xargs git branch -d` and
+  `xargs git fetch` stay allowed (see KNOWN_LIMITATIONS 7f). A second prefix after
+  `xargs` (`xargs sudo git reset --hard`) and options with an optional value
+  (`xargs --replace git reset --hard`) hid the command completely.
+* Commands nested too deeply in `wsl`, `env -S`, `su -c` or `script -c` escalate.
 * `git -c clean.requireForce=false clean -d` was allowed as "does nothing without
   --force" and deletes untracked files. `GIT_CONFIG_PARAMETERS` in front of a git
   command is treated like `GIT_CONFIG_COUNT`.
