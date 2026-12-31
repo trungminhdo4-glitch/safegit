@@ -176,6 +176,10 @@ _DEFAULT_SECRET_PATHS: tuple[str, ...] = (
     "**/.bash_profile",
     "**/.config/powershell/**",
     "**/.local/share/powershell/**",
+    "**/*PowerShell_profile.ps1",
+    "**/profile.ps1",
+    "**/$PROFILE",
+    "**/$PROFILE.*",
 )
 
 _DEFAULT_CI_PATHS: tuple[str, ...] = (

@@ -321,6 +321,10 @@ def _command_option(tokens: list[str]) -> str:
 
 # Only variables that a git verdict depends on are handed down.
 _GIT_VARIABLE = re.compile(r"(?i)^(?:GIT_|(?:SKIP_)?HUSKY$|PRECOMMIT_|GITLEAKS_)")
+# PowerShell reads typographic quotes, as pasted from a document, like plain ones.
+_POWERSHELL_QUOTES = str.maketrans(
+    {**dict.fromkeys("\u201c\u201d\u201e", '"'), **dict.fromkeys("\u2018\u2019\u201a\u201b", "'")}
+)
 _POWERSHELL_ENV = re.compile(r"(?i)^\s*\$env:(\w+)\s*=\s*[\"']?([^\"']*)")
 
 
@@ -428,6 +432,8 @@ class _Parser:
             text = text.replace("\\\n", "")
         if not powershell and not item.is_code:
             text, heredocs = shellscope.extract_heredocs(text)
+        if powershell:
+            text = text.translate(_POWERSHELL_QUOTES)
         if powershell and "@" in text:
             text, bodies = _without_here_strings(text.replace("\r\n", "\n"))
             for body in bodies:

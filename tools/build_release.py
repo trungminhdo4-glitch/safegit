@@ -21,7 +21,7 @@ import sys
 import time
 import zipfile
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 DIST_NAME = "safegit"
 WHEEL_TAG = "py3-none-any"
 

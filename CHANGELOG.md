@@ -4,7 +4,7 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.1.1 - unreleased
 
 Found by using the published 0.1.0 package as an outside user.
 
@@ -30,6 +30,10 @@ Found by using the published 0.1.0 package as an outside user.
   in its command, for example in a path, and `safegit doctor` reported PASS. Both now
   look for the SafeGit hook itself.
 * Installing again adds `"onFailure": "block"` to a SafeGit hook that lacks it.
+* PowerShell reads typographic quotes like plain ones, so `git reset “--hard”` pasted
+  from a document ran unseen. SafeGit reads them the same way now.
+* Writing to a Windows PowerShell profile (`Add-Content $PROFILE ...`) was allowed although
+  the README lists shell profiles as guarded. Reading it stays allowed.
 * `safegit doctor` reported PASS for Claude hooks that cannot block: a command that only
   mentions SafeGit (`echo ...`), goes on after it (`... || true`, `| cat`) or hides it
   (`! ...`, `$(...)`), a Python that no longer exists, a matcher without `Bash`,

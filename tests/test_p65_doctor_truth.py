@@ -204,5 +204,48 @@ class InstallSourceTests(CliHarness):
         self.assertEqual(checks["install_source"], "commit abababababab")
 
 
+class PowerShellTests(CliHarness):
+    def code(self, command: str, tool: str = "PowerShell") -> int:
+        event = {
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool,
+            "tool_input": {"command": command},
+            "cwd": self.root,
+        }
+        return self.run_cli(["hook", "claude"], stdin=json.dumps(event))[0]
+
+    def test_typographic_quotes_do_not_hide_an_option(self) -> None:
+        for command in (
+            "git clean \u201c-fd\u201d",
+            "git clean \u201e-fd\u201c",
+            "git clean \u2018-fd\u2019",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.code(command), 2)
+        self.assertEqual(self.code("echo \u201cgit clean -fd\u201d"), 0)
+        # Bash treats them as ordinary characters.
+        self.assertEqual(self.code('echo "\u201cgit clean -fd\u201d"', "Bash"), 0)
+
+    def test_the_powershell_profile_is_guarded_against_writing(self) -> None:
+        for command in (
+            "Add-Content $PROFILE 'x'",
+            "'x' >> $profile",
+            "Set-Content $PROFILE.CurrentUserAllHosts x",
+            "Add-Content ~/Documents/PowerShell/Microsoft.PowerShell_profile.ps1 x",
+            "Set-Content C:/Users/x/Documents/WindowsPowerShell/profile.ps1 x",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.code(command), 2)
+        for command in (
+            "Get-Content $PROFILE",
+            "Test-Path $PROFILE",
+            "Add-Content $file x",
+            'powershell -c "git status"',
+            'powershell -c "echo a > b.txt"',
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.code(command), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
