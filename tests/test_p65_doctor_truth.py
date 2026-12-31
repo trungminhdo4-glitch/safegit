@@ -145,7 +145,7 @@ class DoctorHookTests(CliHarness):
         self.assertNotIn("\x1b", detail)
 
     def test_a_call_that_only_prints_help_is_reported(self) -> None:
-        for option in ("-h", "--help"):
+        for option in ("-h", "--help", '"--help"', "--he"):
             self.assertEqual(self.status(GUARD + " " + option)[0], "WARN")
 
     @unittest.skipUnless(os.name == "nt", "Windows paths")
@@ -311,6 +311,18 @@ class PowerShellTests(CliHarness):
             "Move-Item $PROFILE old.ps1",
             "echo x > $PROFILE",
             "if ($true) { Set-Content $PROFILE x }",
+            "Set-Content -Confirm:$false $PROFILE x",
+            "Set-Content -Force:$true $PROFILE x",
+            "Set-Content -Path:$PROFILE x",
+            "Set-Content -Pat $PROFILE x",
+            "Set-Content -Value x -Fo $PROFILE",
+            "Copy-Item -Path evil.ps1 $PROFILE",
+            "Copy-Item evil.ps1 -Dest $PROFILE",
+            "Copy-Item evil.ps1 -Destination:$PROFILE",
+            "Copy-Item a.ps1, b.ps1 $PROFILE",
+            "Set-Content $PROFILE, a.txt x",
+            "Set-Content a.txt,$PROFILE x",
+            "Remove-Item a.txt, $PROFILE",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.code(command), 2)
@@ -325,6 +337,11 @@ class PowerShellTests(CliHarness):
             "Set-Content scripts/load-profile.ps1 x",
             "Set-Content -Path a.txt -Value $PROFILE",
             "Copy-Item $PROFILE ./backup.ps1",
+            "Copy-Item -Path $PROFILE ./backup.ps1",
+            "Copy-Item -Destination ./backup.ps1 $PROFILE",
+            "Copy-Item a.ps1, $PROFILE ./backup",
+            "Set-Content -Path a.txt $PROFILE",
+            "Set-Content a.txt -Value:$PROFILE",
             "Get-Content $PROFILE > copy.txt",
             "./profile.ps1",
         ):

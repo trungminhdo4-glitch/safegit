@@ -1109,7 +1109,7 @@ def _claude_hook_problem(matcher: Any, hook: dict[str, Any], project: str = "") 
             "cannot confirm that SafeGit's exit code survives the rest of the hook command "
             "('|| true' loses it, '|| exit 2' keeps it); a crash might not block" + _REPLACE_HOOK
         )
-    if re.search(r"\s(?:-h|--help)\b", command[start.end() :]):
+    if re.search(r"""\s["']?(?:-h|--he?l?p?)\b""", command[start.end() :]):
         return "the hook only prints a help text" + _REPLACE_HOOK
     if not _matcher_covers(matcher, "Bash"):
         return "the hook does not cover the Bash tool (matcher %r)" % (matcher,)

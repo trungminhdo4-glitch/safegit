@@ -82,8 +82,8 @@ hidden in a footnote of the README.
    `call git ...`, `@git ...`, `g^it ...`, `for /f`, `!X!` and `set HUSKY=0&& git ...`.
    `git diff --output=file` overwrites a file that is not protected.
    Writing to the PowerShell profile is seen as `Add-Content $PROFILE ...` or
-   `>> $PROFILE`, but not through another variable, `$($PROFILE)`, `-Path:$PROFILE`,
-   `-OutFile $PROFILE` or `powershell -c` inside another shell.
+   `>> $PROFILE`, but not through another variable, `$($PROFILE)`, `Set-Item`, `Clear-Item`,
+   `-OutFile $PROFILE`, `$PSHOME\profile.ps1` or `powershell -c` inside another shell.
 8. **Aliases and functions.** `alias gs='git status'` or a shell function
    named `git` is not resolved from a command string. A command invoked
    through an alias is not recognised as git.

@@ -2558,36 +2558,71 @@ _POWERSHELL_FIRST_ARGUMENT_WRITERS = frozenset(
 _POWERSHELL_SECOND_ARGUMENT_WRITERS = frozenset(
     "copy-item copy cp cpi move-item mi mv move".split()
 )
-_POWERSHELL_TARGET = re.compile(r"(?i)-(?:path|literalpath|filepath|destination|pspath|lp)")
-_POWERSHELL_SWITCH = re.compile(
-    r"(?i)-(?:force|append|noclobber|nonewline|recurse|passthru|verbose|whatif|confirm)"
-)
+_POWERSHELL_PATHS = ("path", "literalpath", "filepath", "pspath", "lp")
+_POWERSHELL_SWITCHES = (
+    "force append noclobber nonewline recurse passthru verbose whatif confirm container "
+    "asbytestream"
+).split()
 
 
 def _writes_powershell_profile(parsed: shellparse.ParseResult) -> bool:
     return any(_command_writes_profile(list(item.argv)) for item in parsed.commands)
 
 
+def _powershell_parameter(token: str) -> str:
+    """What a parameter does: ``path``, ``destination``, ``switch`` or ``other``.
+
+    PowerShell accepts every unambiguous beginning of a name, such as ``-Dest``.
+    """
+    name = token[1:].lower()
+    if len(name) > 1 and any(item.startswith(name) for item in _POWERSHELL_PATHS):
+        return "path"
+    if name and "destination".startswith(name):
+        return "destination"
+    if len(name) > 1 and any(item.startswith(name) for item in _POWERSHELL_SWITCHES):
+        return "switch"
+    return "other"
+
+
 def _command_writes_profile(argv: list[str]) -> bool:
-    program = shellparse.basename(argv[0]).lower()
-    first = program in _POWERSHELL_FIRST_ARGUMENT_WRITERS
-    second = program in _POWERSHELL_SECOND_ARGUMENT_WRITERS
+    """Whether a writing cmdlet or a redirection has the profile as its target."""
+    roles: list[str] = []  # where the profile appears: a parameter, or "0", "1", ...
+    named: set[str] = set()
     position = 0
-    for index, token in enumerate(argv[1:], start=1):
-        before = argv[index - 1]
-        is_value = before.startswith("-") and not _POWERSHELL_SWITCH.fullmatch(before)
-        if _POWERSHELL_PROFILE.fullmatch(token):
-            if token.lstrip("0123456789").startswith(">") or before.endswith(">"):
-                return True
-            if is_value:
-                names_target = _POWERSHELL_TARGET.fullmatch(before) is not None
-                if names_target and (first or (second and before.lower() == "-destination")):
+    pending = ""  # the parameter whose value comes next
+    before = argv[0]
+    for token in argv[1:]:
+        value = token
+        if token.startswith("-"):
+            name, colon, value = token.partition(":")
+            pending = _powershell_parameter(name)
+            named.add(pending)
+            if not colon:
+                if pending == "switch":
+                    pending = ""
+                before = token
+                continue
+        role = pending or str(position)
+        for item in value.split(","):
+            if _POWERSHELL_PROFILE.fullmatch(item):
+                if item.lstrip("0123456789").startswith(">") or before.endswith(">"):
                     return True
-            elif (first and position == 0) or (second and position == 1):
-                return True
-        if not token.startswith("-") and not is_value:
-            position += 1
-    return False
+                roles.append(role)
+        if not value.endswith(","):  # "a, b" is one list
+            position += not pending
+            pending = ""
+        before = token
+    program = shellparse.basename(argv[0]).lower()
+    targets = set()
+    if program in _POWERSHELL_FIRST_ARGUMENT_WRITERS:
+        targets.add("path")
+        if "path" not in named:
+            targets.add("0")
+    if program in _POWERSHELL_SECOND_ARGUMENT_WRITERS:
+        targets.add("destination")
+        if "destination" not in named:
+            targets.add("0" if "path" in named else "1")
+    return not targets.isdisjoint(roles)
 
 
 def _profile_finding(command: str, policy: policy_module.Policy) -> Finding:
