@@ -17,9 +17,9 @@ Download the wheel from the
 [release page](https://github.com/trungminhdo4-glitch/safegit/releases), then:
 
 ```bash
-pipx install ./safegit-0.1.0-py3-none-any.whl    # recommended: isolated
+pipx install ./safegit-0.1.1-py3-none-any.whl    # recommended: isolated
 # or
-python -m pip install ./safegit-0.1.0-py3-none-any.whl
+python -m pip install ./safegit-0.1.1-py3-none-any.whl
 ```
 
 Without installing (source checkout):
