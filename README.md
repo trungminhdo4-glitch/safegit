@@ -139,7 +139,7 @@ See [`docs/KNOWN_LIMITATIONS.md`](docs/KNOWN_LIMITATIONS.md) and
 Requires Python 3.9+ and `git` on `PATH`. No third-party packages.
 
 ```bash
-pipx install https://github.com/trungminhdo4-glitch/safegit/releases/download/v0.1.0/safegit-0.1.0-py3-none-any.whl
+pipx install https://github.com/trungminhdo4-glitch/safegit/releases/download/v0.1.1/safegit-0.1.1-py3-none-any.whl
 safegit doctor            # check the installation
 safegit selftest          # verify the built-in rule expectations
 ```
