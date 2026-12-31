@@ -11,10 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
-from importlib import metadata
 from typing import Any
-from urllib.parse import urlsplit
-from urllib.request import url2pathname
 
 from . import (
     __version__,
@@ -197,6 +194,11 @@ def _install_source(show_path: bool = False) -> str:
     not tell which rules are active.  pip records the commit of a git install (PEP 610).
     This is information only: whatever goes wrong here must not stop ``doctor``.
     """
+    # Imported here because every hook call would pay for them otherwise.
+    from importlib import metadata
+    from urllib.parse import urlsplit
+    from urllib.request import url2pathname
+
     try:
         package_dir = pathlib.Path(__file__).resolve().parent
         tree = "source tree %s" % package_dir if show_path else "source tree"

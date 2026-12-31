@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import time
 import unittest
@@ -209,7 +210,7 @@ class InstallSourceTests(CliHarness):
         fake = mock.Mock()
         fake.locate_file.return_value = located or pathlib.Path(cli.__file__).parent
         fake.read_text.return_value = recorded
-        with mock.patch.object(cli.metadata, "distribution", return_value=fake):
+        with mock.patch.object(metadata, "distribution", return_value=fake):
             return cli._install_source()
 
     def test_a_git_install_names_its_commit(self) -> None:
@@ -242,7 +243,7 @@ class InstallSourceTests(CliHarness):
 
     def test_a_source_tree_without_metadata_is_named(self) -> None:
         with mock.patch.object(
-            cli.metadata, "distribution", side_effect=metadata.PackageNotFoundError("safegit")
+            metadata, "distribution", side_effect=metadata.PackageNotFoundError("safegit")
         ):
             self.assertEqual(cli._install_source(), "source tree")
             _, text, _ = self.run_cli(["version", "--json"])
@@ -256,6 +257,21 @@ class InstallSourceTests(CliHarness):
         self.assertIn("commit abababababab", text)
         checks = {c["check"]: c["detail"] for c in json.loads(out)["checks"]}
         self.assertEqual(checks["install_source"], "commit abababababab")
+
+
+class StartTimeTests(unittest.TestCase):
+    def test_the_hook_does_not_load_what_only_doctor_needs(self) -> None:
+        """They took about 150 ms of every single command."""
+        code = "import sys, safegit.cli; print([m for m in sys.argv[1:] if m in sys.modules])"
+        source = str(pathlib.Path(cli.__file__).resolve().parents[1])
+        loaded = subprocess.run(
+            [sys.executable, "-c", code, "importlib.metadata", "urllib.request"],
+            env={**os.environ, "PYTHONPATH": source},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        self.assertEqual(loaded.strip(), "[]")
 
 
 class PowerShellTests(CliHarness):
