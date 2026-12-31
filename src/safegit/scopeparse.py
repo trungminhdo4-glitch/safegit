@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import dataclasses
 import re
+from collections.abc import Sequence
 
 from . import shellscope
 from .shellparse import (
+    _ENV_ASSIGN_RE,
     _INTERPRETER_PROGRAMS,
     _INVOKE_EXPRESSION,
     _LEADING_KEYWORDS,
@@ -32,6 +34,7 @@ from .shellparse import (
     _powershell_statement,
     _start_process_body,
     basename,
+    runs_under_xargs,
     strip_wrappers,
     tokenize,
     tokenize_marked,
@@ -147,6 +150,8 @@ class _Pending:
     # Program source read as if it were shell: whatever is found counts, but
     # nothing is lost when it is not read to the end.
     is_guess: bool = False
+    # Variables set for the program that runs this text (HUSKY=0 bash -c ...).
+    env: tuple[tuple[str, str], ...] = ()
 
 
 _CODE_PROGRAMS = frozenset(
@@ -247,6 +252,94 @@ def _without_here_strings(text: str) -> tuple[str, list[str]]:
     return "".join(out), bodies
 
 
+def _quoted_rest(marked: list[tuple[str, bool]]) -> str:
+    """Words as shell text again; run-time words stay visible as such."""
+    return " ".join(
+        token if dynamic else "'" + token.replace("'", "'\"'\"'") + "'" for token, dynamic in marked
+    )
+
+
+def _env_split_string(marked: list[tuple[str, bool]], stripped: int) -> str | None:
+    """The command line in ``env -S 'git status' ...`` (GNU and BSD env)."""
+    prefix = marked[:stripped]
+    start = next((i for i, (token, _) in enumerate(prefix) if basename(token) == "env"), None)
+    if start is None:
+        return None
+    index = start + 1
+    while index < len(marked):
+        token = marked[index][0]
+        value: str | None = None
+        if token.startswith("--s"):  # --split-string is the only one with an s
+            _, separator, attached = token.partition("=")
+            value = attached if separator else None
+        elif token.startswith("--") or not token.startswith("-"):
+            if token in ("--unset", "--chdir"):
+                index += 1
+            elif not token.startswith("-") and not _ENV_ASSIGN_RE.match(token):
+                return None
+            index += 1
+            continue
+        else:
+            cluster = re.match(r"^-[^uCaPS]*S(.*)$", token, re.DOTALL)
+            if cluster is None:
+                index += 2 if re.match(r"^-[^uCaP]*[uCaP]$", token) else 1
+                continue
+            value = cluster.group(1) or None
+        if value is None:
+            index += 1
+            if index >= len(marked):
+                return None
+            value = marked[index][0]
+        return value + " " + _quoted_rest(marked[index + 1 :])
+    return None
+
+
+_WSL_VALUE_OPTIONS = frozenset(
+    {"-d", "--distribution", "--distribution-id", "-u", "--user", "--cd", "--shell-type"}
+)
+
+
+def _wsl_command(marked: list[tuple[str, bool]]) -> str:
+    """What ``wsl [options] [--] command`` runs; the first word may be a whole line."""
+    index = 1
+    while index < len(marked) and marked[index][0].startswith(("-", "~")):
+        index += 2 if marked[index][0].lower() in _WSL_VALUE_OPTIONS else 1
+    if index >= len(marked):
+        return ""
+    return marked[index][0] + " " + _quoted_rest(marked[index + 1 :])
+
+
+def _command_option(tokens: list[str]) -> str:
+    """The value of ``-c``/``--command`` in ``su`` and ``script``."""
+    for index, token in enumerate(tokens[1:], start=1):
+        if token.startswith("--command="):
+            return token.partition("=")[2]
+        if token == "--command" or re.match(r"^-[a-zA-Z]*c$", token):
+            return " ".join(tokens[index + 1 : index + 2])
+    return ""
+
+
+# Only variables that a git verdict depends on are handed down.
+_GIT_VARIABLE = re.compile(r"(?i)^(?:GIT_|(?:SKIP_)?HUSKY$|PRECOMMIT_|GITLEAKS_)")
+# PowerShell reads typographic quotes, as pasted from a document, like plain ones.
+_POWERSHELL_QUOTES = str.maketrans(
+    {**dict.fromkeys("\u201c\u201d\u201e", '"'), **dict.fromkeys("\u2018\u2019\u201a\u201b", "'")}
+)
+_POWERSHELL_ENV = re.compile(r"(?i)^\s*\$env:(\w+)\s*=\s*[\"']?([^\"']*)")
+
+
+def _exported(part: str, tokens: list[str], dialect: str) -> list[tuple[str, str]]:
+    """``export A=1`` / ``$env:A = '1'``: variables every later command inherits."""
+    if dialect == DIALECT_POWERSHELL:
+        match = _POWERSHELL_ENV.match(part)
+        pairs = [(match.group(1), match.group(2).strip())] if match else []
+    elif tokens and tokens[0] == "export":
+        pairs = [(t.partition("=")[0], t.partition("=")[2]) for t in tokens[1:] if "=" in t]
+    else:
+        pairs = []
+    return [pair for pair in pairs if _GIT_VARIABLE.match(pair[0])]
+
+
 def opaque_reason(command: ParsedCommand) -> str:
     return "INTERPRETER_WITHOUT_COMMAND_FLAG:%s" % basename(command.argv[0])
 
@@ -259,6 +352,7 @@ class _Parser:
         self.pending: list[_Pending] = []
         self.pipelines = 0
         self.guesses: list[_Pending] = []
+        self.exported: list[tuple[str, str]] = []
 
     def run(self, command: str, dialect: str) -> ParseResult:
         if len(command) > MAX_COMMAND_CHARS:
@@ -305,6 +399,7 @@ class _Parser:
         from_substitution: bool = False,
         is_code: bool = False,
         is_guess: bool = False,
+        env: Sequence[tuple[str, str]] = (),
     ) -> None:
         if not body.strip():
             return
@@ -325,6 +420,7 @@ class _Parser:
                 self.pipelines,
                 is_code,
                 is_guess,
+                parent.env + tuple(pair for pair in env if _GIT_VARIABLE.match(pair[0])),
             )
         )
 
@@ -336,6 +432,8 @@ class _Parser:
             text = text.replace("\\\n", "")
         if not powershell and not item.is_code:
             text, heredocs = shellscope.extract_heredocs(text)
+        if powershell:
+            text = text.translate(_POWERSHELL_QUOTES)
         if powershell and "@" in text:
             text, bodies = _without_here_strings(text.replace("\r\n", "\n"))
             for body in bodies:
@@ -497,6 +595,8 @@ class _Parser:
                 dynamic = dynamic[len(tokens) - len(stripped) :]
                 tokens = stripped
                 assignments.extend(more)
+        self._parse_wrapped(marked, list(zip(tokens, dynamic)), item, steps, assignments)
+        self.exported.extend(_exported(part, tokens, current))
         tokens, dynamic = _without_prefix(tokens, dynamic)
         if not tokens:
             return None
@@ -512,11 +612,12 @@ class _Parser:
             raw=part.strip(),
             nested_depth=item.depth,
             from_substitution=item.from_substitution,
-            env_assignments=tuple(assignments),
+            env_assignments=(*self.exported, *item.env, *assignments),
             dynamic=tuple(dynamic),
             steps=tuple(steps),
             pipeline=self.pipelines,
             heredocs=tuple(doc.body for doc in docs),
+            stdin_args=runs_under_xargs(raw, tokens),
         )
         kind = shellscope.STEP_SURE
         if conditional or (raw and raw[0].lower() in _LEADING_KEYWORDS):
@@ -578,6 +679,29 @@ class _Parser:
                 self._nest(doc.body, item, dialect=DIALECT_BASH, steps=steps, variables=None)
         return None
 
+    def _parse_wrapped(
+        self,
+        marked: list[tuple[str, bool]],
+        rest: list[tuple[str, bool]],
+        item: _Pending,
+        steps: list[shellscope.Step],
+        env: list[tuple[str, str]],
+    ) -> None:
+        """Queue the command line that a wrapper program takes as an argument."""
+        bodies = [_env_split_string(marked, len(marked) - len(rest))]
+        head = re.sub(r"\.exe$", "", basename(rest[0][0])) if rest else ""
+        if head == "wsl":
+            bodies.append(_wsl_command(rest))
+            if any(token == "--cd" for token, _ in rest):
+                steps = [*steps, (shellscope.STEP_UNKNOWN, "")]
+        elif head in ("su", "script"):
+            bodies.append(_command_option([token for token, _ in rest]))
+        for body in bodies:
+            if body:
+                self._nest(
+                    body, item, dialect=DIALECT_BASH, steps=steps, variables=None, env=env
+                )
+
     def _parse_interpreter(
         self,
         command: ParsedCommand,
@@ -610,7 +734,14 @@ class _Parser:
         if is_code:
             self._nest_code(body, item, steps)
             return
-        self._nest(body, item, dialect=body_dialect, steps=steps, variables=None)
+        self._nest(
+            body,
+            item,
+            dialect=body_dialect,
+            steps=steps,
+            variables=None,
+            env=command.env_assignments,
+        )
 
     def _nest_code(
         self, code: str, item: _Pending, steps: list[shellscope.Step]

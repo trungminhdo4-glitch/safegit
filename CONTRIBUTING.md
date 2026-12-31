@@ -23,7 +23,7 @@ existing machinery more correct, not add new layers.
 git clone <your fork>
 cd safegit
 python -m unittest discover -s tests          # full suite (~2.5 min)
-python -m safegit --help
+PYTHONPATH=src python -m safegit --help
 ```
 
 There is nothing to install and no build step.
@@ -43,7 +43,7 @@ There is nothing to install and no build step.
 
 1. `python -m py_compile src/safegit/*.py` passes.
 2. `python -m unittest discover -s tests` is green.
-3. `python -m safegit selftest` is green.
+3. `PYTHONPATH=src python -m safegit selftest` is green.
 4. New rule ids are added to `RULE_IDS` and have a default verdict in every
    profile (`default`, `strict`, `relaxed`, `ci`).
 5. The README, `docs/CONFIGURATION.md` and `docs/KNOWN_LIMITATIONS.md` are

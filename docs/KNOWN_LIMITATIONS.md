@@ -1,7 +1,7 @@
 # Known limitations
 
 This document is deliberately blunt. Every entry is a real, observed property
-of version 0.1.0. Nothing here is hypothetical, and nothing is
+of version 0.1.1. Nothing here is hypothetical, and nothing is
 hidden in a footnote of the README.
 
 ## Enforcement boundaries
@@ -36,7 +36,9 @@ hidden in a footnote of the README.
 6. **Opaque indirection is reported, not understood.** `./deploy.sh`, `make
    release`, `npm test`, a `pip` script or an MCP tool that performs git
    operations internally is out of scope. An interpreter that is given a file
-   (`python run.py`) escalates to `UNKNOWN`. SafeGit does not read scripts to
+   (`python run.py`, also `python -m pytest`, `node --test`) escalates to
+   `UNKNOWN`, which blocks the call in hook mode; `pytest` or `npm test` run as
+   programs of their own are not judged. SafeGit does not read scripts to
    find out what they do: reading was tried and rejected in review, because
    loaders, globs, imports and generated code run text that was not read.
 7. **Shell semantics are approximated.** The tokeniser handles quoting,
@@ -61,6 +63,27 @@ hidden in a footnote of the README.
    when `.claude/settings.json` differs needs the owner). Trees are compared with
    `git diff-tree`, which touches no index and runs no hook; a partial clone may
    still fetch objects on git versions that ignore `GIT_NO_LAZY_FETCH`.
+7e. **Text in a here-document is read as commands too.** `cat > notes.md <<'EOF'`
+   with a line `git reset --hard` in it is denied although it only writes text.
+7f. **`xargs git ...` gets arguments the text does not show.** Where they could
+   change the verdict (`xargs git reset`, `xargs git push`, `xargs git tag`) the
+   call escalates, also when the input is only a list of files. Two everyday forms
+   stay allowed although hostile input can misuse them: `xargs git branch -d`
+   (`-f` on stdin deletes an unmerged branch) and `xargs git fetch` (`+a:a`
+   overwrites a branch). `xargs sh -c "git reset {}"`, `parallel` and `watch` are
+   not understood.
+7g. **Not every way to wrap a command is known.** `ssh`, `docker run`, `uv run`,
+   `npx -c`, `tmux`, `su -c'...'` without a space and `env env -S '...'` hide the
+   command from SafeGit. `export HUSKY=0` is seen, `declare -x HUSKY=0` is not. Text
+   after more than 30,000 characters is only read by the simpler of two parsers.
+7h. **Text that a shell turns into a command is not always followed.** Allowed although
+   they run a guarded command: computed words in PowerShell
+   (`git reset ('--ha'+'rd')`), `source <(echo ...)`, and in `cmd /c`
+   `call git ...`, `@git ...`, `g^it ...`, `for /f`, `!X!` and `set HUSKY=0&& git ...`.
+   `git diff --output=file` overwrites a file that is not protected.
+   Writing to the PowerShell profile is seen as `Add-Content $PROFILE ...` or
+   `>> $PROFILE`, but not through another variable, `$($PROFILE)`, `Set-Item`, `Clear-Item`,
+   `-OutFile $PROFILE`, `$PSHOME\profile.ps1` or `powershell -c` inside another shell.
 8. **Aliases and functions.** `alias gs='git status'` or a shell function
    named `git` is not resolved from a command string. A command invoked
    through an alias is not recognised as git.

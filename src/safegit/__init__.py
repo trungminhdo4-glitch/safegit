@@ -13,5 +13,5 @@ from __future__ import annotations
 __all__ = ["__version__", "PRODUCT_NAME", "SPEC_VERSION"]
 
 PRODUCT_NAME = "SafeGit"
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 SPEC_VERSION = "safegit.policy/1"

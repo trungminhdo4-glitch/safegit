@@ -104,7 +104,9 @@ Secret (write denied): `**/.env`, `**/.env.*`, `**/*.pem`, `**/*.key`,
 `**/credentials`, `**/credentials.*`, `**/*_secret`, `**/*_secret.*`,
 `**/.aws/**`, `**/.ssh/**`, `**/id_rsa*`, `**/.netrc`, `**/.bashrc`,
 `**/.zshrc`, `**/.profile`, `**/.bash_profile`, `**/.config/powershell/**`,
-`**/.local/share/powershell/**`. Known template names are allowlisted.
+`**/.local/share/powershell/**`, `**/*PowerShell_profile.ps1`, and in PowerShell
+commands also `$PROFILE` and `PowerShell/profile.ps1` as the target of a writing cmdlet or
+a redirect. Known template names are allowlisted.
 
 If a policy file omits one of these lists, the built-in defaults apply - a
 minimal policy can never silently remove all protection.

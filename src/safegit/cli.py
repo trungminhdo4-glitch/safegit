@@ -37,6 +37,8 @@ from .verdicts import (
 SUPPORTED_PYTHON = (3, 9)
 CLAUDE_HOOK_MATCHER = "Bash|PowerShell|Write|Edit|NotebookEdit|MultiEdit|Task|mcp__.*"
 CLAUDE_HOOK_TIMEOUT_SECONDS = 15
+# SafeGit itself may spend this long probing git before it blocks.
+CLAUDE_HOOK_MINIMUM_SECONDS = gitstate.DEFAULT_BUDGET_SECONDS
 SAFEGIT_PACKAGE_NAME = "safegit"
 _SHELL_METACHARACTERS = set("&|<>^%\"`$'")
 _ISOLATED_PYTHON = sys.version_info >= (3, 11)
@@ -65,11 +67,7 @@ def _guard_against_cwd_shadowing() -> None:
             resolved = candidate.resolve()
         except OSError:
             continue
-        if (
-            resolved.is_file()
-            and resolved.parent != package_dir
-            and cwd != package_dir.parent
-        ):
+        if resolved.is_file() and resolved.parent != package_dir and cwd != package_dir.parent:
             sys.stderr.write(
                 "SAFEGIT_SHADOWED_BY_WORKING_DIRECTORY: refusing to run, "
                 "%s would be imported instead of SafeGit\n" % resolved
@@ -175,6 +173,7 @@ def cmd_version(args: argparse.Namespace) -> int:
     payload = {
         "name": "SafeGit",
         "version": __version__,
+        "source": _install_source(),
         "python": "%d.%d.%d" % sys.version_info[:3],
         "git": _git_version(args.git if hasattr(args, "git") else "git"),
     }
@@ -182,9 +181,48 @@ def cmd_version(args: argparse.Namespace) -> int:
         _print_json(payload)
     else:
         sys.stdout.write(
-            "SafeGit %s (python %s, %s)\n" % (payload["version"], payload["python"], payload["git"])
+            "SafeGit %s (%s, python %s, %s)\n"
+            % (payload["version"], payload["source"], payload["python"], payload["git"])
         )
     return 0
+
+
+def _install_source(show_path: bool = False) -> str:
+    """Where the running code came from.
+
+    Two builds between releases carry the same version number, so the number alone does
+    not tell which rules are active.  pip records the commit of a git install (PEP 610).
+    This is information only: whatever goes wrong here must not stop ``doctor``.
+    """
+    # Imported here because every hook call would pay for them otherwise.
+    from importlib import metadata
+    from urllib.parse import urlsplit
+    from urllib.request import url2pathname
+
+    try:
+        package_dir = pathlib.Path(__file__).resolve().parent
+        tree = "source tree %s" % package_dir if show_path else "source tree"
+        try:
+            distribution = metadata.distribution(SAFEGIT_PACKAGE_NAME)
+        except metadata.PackageNotFoundError:
+            return tree
+        origin = json.loads(distribution.read_text("direct_url.json") or "{}")
+        if (origin.get("dir_info") or {}).get("editable") is True:
+            # An editable install runs from the folder it was made from.
+            folder = pathlib.Path(url2pathname(urlsplit(origin["url"]).path)).resolve()
+            return "editable install" if folder in package_dir.parents else tree
+        # Metadata of another copy says nothing about the code that is running.
+        located = pathlib.Path(str(distribution.locate_file(SAFEGIT_PACKAGE_NAME))).resolve()
+        if located != package_dir:
+            return tree
+        commit = str((origin.get("vcs_info") or {}).get("commit_id") or "")
+        if re.fullmatch(r"[0-9a-f]{7,64}", commit):
+            return "commit %s" % commit[:12]
+        if "archive_info" in origin:
+            return "archive, commit not recorded"
+        return "commit not recorded"
+    except Exception:  # noqa: BLE001
+        return "unknown"
 
 
 def _git_version(git_executable: str) -> str:
@@ -732,6 +770,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         ),
     )
 
+    add("install_source", "PASS", _install_source(show_path=True))
+
     git_executable = args.git or "git"
     git_ok = gitstate.is_git_executable_available(git_executable)
     add("git_available", "PASS" if git_ok else "FAIL", _git_version(git_executable))
@@ -781,16 +821,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     claude_settings = pathlib.Path(cwd) / ".claude" / "settings.json"
     opencode_plugin = pathlib.Path(cwd).joinpath(*OPENCODE_PLUGIN_DIR, "safegit.js")
-    broken_hook = os.name == "nt" and _claude_hook_has_backslash(claude_settings)
+    found, problem = _check_claude_hooks(claude_settings)
     add(
         "claude_hook",
-        "PASS" if _file_mentions(claude_settings, "safegit") and not broken_hook else "WARN",
-        "hook command has backslash paths, which Git Bash cannot run; "
-        "run 'safegit install claude --write' again"
-        if broken_hook
-        else str(claude_settings)
-        if claude_settings.is_file()
-        else "no project .claude/settings.json",
+        "PASS" if found and not problem else "WARN",
+        problem
+        or (
+            str(claude_settings)
+            if claude_settings.is_file()
+            else "no project .claude/settings.json"
+        ),
     )
     add(
         "opencode_plugin",
@@ -838,15 +878,6 @@ def _is_writable(path: pathlib.Path) -> bool:
             return False
         probe = probe.parent
     return os.access(probe, os.W_OK)
-
-
-def _file_mentions(path: pathlib.Path, needle: str) -> bool:
-    if not path.is_file():
-        return False
-    try:
-        return needle in path.read_text(encoding="utf-8", errors="replace").lower()
-    except OSError:
-        return False
 
 
 _EXPECTATIONS: tuple[tuple[str, str, str], ...] = (
@@ -958,13 +989,146 @@ def cmd_install(args: argparse.Namespace) -> int:
     return _fail("unknown integration: %s" % host, EXIT_USAGE)
 
 
-def _claude_hook_has_backslash(settings_path: pathlib.Path) -> bool:
+_CLAUDE_HOOK = re.compile(r"(?i)\bsafegit(?:\.exe)?[\"']?\s+hook\s+claude\b")
+_INSTALLED_CLAUDE_HOOK = "-m safegit hook claude"
+# The forms of a hook command that doctor can vouch for: nothing in front of SafeGit but a
+# change of folder and variables, nothing behind it that could replace its exit code.
+_SHELL_WORD = r"""(?: "(?:\\.|[^"\\`$]|\$(?!\())*" | '[^']*' | [^\s"'`;&|<>(){}\#$] | \$(?!\() )+"""
+_CLAUDE_HOOK_START = re.compile(
+    r"""(?x) \s*
+    (?: cd _+ {word} _* (?: && | ; ) _* )?
+    (?: & _+ )?
+    (?: (?: exec | command | env | uv _+ run | poetry _+ run ) _+ )*
+    (?: [A-Za-z\d]+ (?: \x5f [A-Za-z\d]+ )* = (?: {word} )? _+ )*
+    (?: (?P<program> {word} ) _+ (?: (?: -[bBdEIOPqRsSuv]+ | -\d[\d.]* | -X _* [\w=]+ ) _+ )* -m _+ safegit
+      | (?P<script> (?: {word} [/\\] )? safegit (?: \.exe )? | "[^"`]*[/\\]safegit (?: \.exe )? " ) )
+    _+ hook _+ claude (?= \s | [;&|] | $ )""".replace("_", "[ \\t]").replace("{word}", _SHELL_WORD)
+)
+_CLAUDE_HOOK_END = re.compile(
+    r"""(?sx)
+    (?: _+ {word} (?! [<>] ) | (?: _+ \d )? _* (?: >&\d | (?: &> | >>? ) _* {word} ) )*
+    (?: _* && [^;|&\r\n`()]* )?
+    (?: _* \|\| _* exit _+ 2 )?
+    (?: _* ; _* exit _+ \$ {status} )?
+    \s*""".replace("_", "[ \\t]")
+    .replace("{word}", _SHELL_WORD)
+    # In PowerShell $? is only true or false, so "exit $?" loses the code there.
+    .replace(
+        "{status}", "(?i:LASTEXITCODE)" if os.name == "nt" else r"(?: \? | (?i:LASTEXITCODE) )"
+    )
+)
+_PLAIN_LAUNCHER = re.compile(r'\s*(?:"[^"]+"|[^\s"]+)\s+(?:-P\s+)?')
+_PYTHON_NAME = re.compile(r"(?i)(?:python|pypy|py)[\d.]*w?(?:\.exe)?")
+
+
+def _check_claude_hooks(settings_path: pathlib.Path) -> tuple[bool, str]:
+    """Whether the settings file has a SafeGit hook, and what keeps it from blocking.
+
+    This only reads the file.  The commands come from the project, so running one to
+    try it out would let a repository start programs through ``safegit doctor``.
+    """
     try:
-        entries = json.loads(settings_path.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
-        commands = [str(hook.get("command", "")) for entry in entries for hook in entry["hooks"]]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        hooks = [
+            (entry.get("matcher"), hook)
+            for entry in settings["hooks"]["PreToolUse"]
+            for hook in entry["hooks"]
+            if _CLAUDE_HOOK.search(str(hook.get("command", "")))
+        ]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return False, ""
+    for path in (settings_path, settings_path.with_name("settings.local.json")):
+        if hooks and _disables_hooks(path):
+            return True, "'disableAllHooks' is set in %s, so no hook runs" % path
+    project = str(settings_path.parent.parent)
+    problems = (_claude_hook_problem(matcher, hook, project) for matcher, hook in hooks)
+    return bool(hooks), next((problem for problem in problems if problem), "")
+
+
+def _disables_hooks(settings_path: pathlib.Path) -> bool:
+    try:
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        return settings.get("disableAllHooks") is True
+    except (OSError, ValueError, AttributeError, RecursionError):
         return False
-    return any("-m safegit hook claude" in command and "\\" in command for command in commands)
+
+
+_REPLACE_HOOK = "; remove this hook and run 'safegit install claude --write'"
+
+
+def _program_is_missing(program: str, project: str) -> bool:
+    """Look the program up without starting it; what cannot be resolved here counts as present."""
+    for name in ("${CLAUDE_PROJECT_DIR}", "$CLAUDE_PROJECT_DIR"):
+        program = program.replace(name, project)
+    program = os.path.expanduser(os.path.expandvars(program))
+    if "$" in program:
+        return False
+    if not re.search(r"[/\\]", program):
+        return shutil.which(program) is None
+    # On Windows a path such as /usr/bin/python3 belongs to Git Bash and cannot be checked.
+    if os.name == "nt" and program.startswith("/"):
+        return False
+    path = os.path.join(project, program)
+    return not (os.path.exists(path) or os.path.exists(path + ".exe"))
+
+
+def _claude_hook_problem(matcher: Any, hook: dict[str, Any], project: str = "") -> str:
+    command = str(hook.get("command", ""))
+    if hook.get("type", "command") != "command" or hook.get("async") or hook.get("if"):
+        return (
+            "the hook cannot block every command: 'type' must be \"command\", without "
+            "'async' and 'if'" + _REPLACE_HOOK
+        )
+    unquoted = re.sub(r"""\"[^\"]*\"|'[^']*'""", "", command)
+    if os.name == "nt" and "\\" in unquoted and hook.get("shell") != "powershell":
+        if _INSTALLED_CLAUDE_HOOK not in command:
+            return "hook command has backslash paths, which Git Bash cannot run" + _REPLACE_HOOK
+        return (
+            "hook command has backslash paths, which Git Bash cannot run; "
+            "run 'safegit install claude --write' again"
+        )
+    start = _CLAUDE_HOOK_START.match(command)
+    named = (start.group("program") or "python").strip("\"'") if start else ""
+    if (
+        start is None
+        or re.match(r"\w+=", named)
+        or not (
+            named == sys.executable.replace("\\", "/")
+            or _PYTHON_NAME.fullmatch(re.split(r"[/\\]", named)[-1])
+        )
+    ):
+        return "cannot confirm that the hook command really starts SafeGit" + _REPLACE_HOOK
+    program = (start.group("program") or start.group("script")).strip("\"'")
+    # "uv run" and "poetry run" look programs up in an environment of their own.
+    own_lookup = re.search(r"\b(?:uv|poetry)\s+run\s", start.group())
+    if not own_lookup and _program_is_missing(program, project):
+        shown = "".join(char if char.isprintable() else "?" for char in program)
+        return "the hook starts a program that does not exist: " + shown + _REPLACE_HOOK
+    if _CLAUDE_HOOK_END.fullmatch(command, start.end()) is None:
+        return (
+            "cannot confirm that SafeGit's exit code survives the rest of the hook command "
+            "('|| true' loses it, '|| exit 2' keeps it); a crash might not block" + _REPLACE_HOOK
+        )
+    if re.search(r"""\s["']?(?:-h|--he?l?p?)\b""", command[start.end() :]):
+        return "the hook only prints a help text" + _REPLACE_HOOK
+    if not _matcher_covers(matcher, "Bash"):
+        return "the hook does not cover the Bash tool (matcher %r)" % (matcher,)
+    seconds = hook.get("timeout")
+    if isinstance(seconds, (int, float)) and seconds <= CLAUDE_HOOK_MINIMUM_SECONDS:
+        return "the hook timeout of %s s is shorter than SafeGit may need; use %d" % (
+            seconds,
+            CLAUDE_HOOK_TIMEOUT_SECONDS,
+        )
+    return ""
+
+
+def _matcher_covers(matcher: Any, tool: str) -> bool:
+    if matcher in (None, "", "*"):
+        return True
+    try:
+        return re.fullmatch(str(matcher), tool) is not None
+    except re.error:
+        return False
 
 
 def _python_launcher_argv() -> list[str]:
@@ -1112,10 +1276,18 @@ def _merge_claude_settings(existing: dict[str, Any], addition: dict[str, Any]) -
     for entry in pre:
         if isinstance(entry, dict):
             for hook in entry.get("hooks", []) or []:
-                if isinstance(hook, dict) and "safegit" in str(hook.get("command", "")):
-                    # Earlier versions wrote backslash paths, which Git Bash cannot run.
-                    if os.name == "nt" and "-m safegit hook claude" in hook["command"]:
-                        hook["command"] = hook["command"].replace("\\", "/")
+                if isinstance(hook, dict) and _CLAUDE_HOOK.search(str(hook.get("command", ""))):
+                    launcher, installed, pinned = hook["command"].partition(_INSTALLED_CLAUDE_HOOK)
+                    if installed:
+                        # Earlier versions wrote backslash paths, which Git Bash cannot run.
+                        if os.name == "nt":
+                            launcher = launcher.replace("\\", "/")
+                            pinned = pinned.replace("\\", "/")
+                        hook["command"] = launcher + installed + pinned
+                        if _PLAIN_LAUNCHER.fullmatch(launcher):
+                            # The interpreter may have moved; the pinned policy stays.
+                            hook["command"] = _hook_command_prefix() + " hook claude" + pinned
+                        hook.setdefault("onFailure", "block")
                     return merged
     pre.extend(addition["hooks"]["PreToolUse"])
     return merged

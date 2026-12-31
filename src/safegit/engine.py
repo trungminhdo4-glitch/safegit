@@ -2545,6 +2545,96 @@ def evaluate(
         return _evaluate(tool_name, tool_args, ctx=ctx, non_interactive=non_interactive)
 
 
+# "$PROFILE" is a file only in PowerShell; in other shells it is a variable like any other.
+_POWERSHELL_PROFILE = re.compile(
+    r"""(?ix) (?: \d? >>? )?
+    (?: \$ (?: \{ (?: global: )? profile \} | (?: global: )? profile ) (?: \. \w+ )?
+      | (?: .* [/\\] )? (?: windows )? powershell [/\\] profile\.ps1 )"""
+)
+_POWERSHELL_FIRST_ARGUMENT_WRITERS = frozenset(
+    "add-content ac set-content sc clear-content clc out-file tee-object tee new-item ni "
+    "remove-item ri rm del erase rename-item rni ren move-item mi mv move".split()
+)
+_POWERSHELL_SECOND_ARGUMENT_WRITERS = frozenset(
+    "copy-item copy cp cpi move-item mi mv move".split()
+)
+_POWERSHELL_PATHS = ("path", "literalpath", "filepath", "pspath", "lp")
+_POWERSHELL_SWITCHES = (
+    "force append noclobber nonewline recurse passthru verbose whatif confirm container "
+    "asbytestream"
+).split()
+
+
+def _writes_powershell_profile(parsed: shellparse.ParseResult) -> bool:
+    return any(_command_writes_profile(list(item.argv)) for item in parsed.commands)
+
+
+def _powershell_parameter(token: str) -> str:
+    """What a parameter does: ``path``, ``destination``, ``switch`` or ``other``.
+
+    PowerShell accepts every unambiguous beginning of a name, such as ``-Dest``.
+    """
+    name = token[1:].lower()
+    if len(name) > 1 and any(item.startswith(name) for item in _POWERSHELL_PATHS):
+        return "path"
+    if name and "destination".startswith(name):
+        return "destination"
+    if len(name) > 1 and any(item.startswith(name) for item in _POWERSHELL_SWITCHES):
+        return "switch"
+    return "other"
+
+
+def _command_writes_profile(argv: list[str]) -> bool:
+    """Whether a writing cmdlet or a redirection has the profile as its target."""
+    roles: list[str] = []  # where the profile appears: a parameter, or "0", "1", ...
+    named: set[str] = set()
+    position = 0
+    pending = ""  # the parameter whose value comes next
+    before = argv[0]
+    for token in argv[1:]:
+        value = token
+        if token.startswith("-"):
+            name, colon, value = token.partition(":")
+            pending = _powershell_parameter(name)
+            named.add(pending)
+            if not colon:
+                if pending == "switch":
+                    pending = ""
+                before = token
+                continue
+        role = pending or str(position)
+        for item in value.split(","):
+            if _POWERSHELL_PROFILE.fullmatch(item):
+                if item.lstrip("0123456789").startswith(">") or before.endswith(">"):
+                    return True
+                roles.append(role)
+        if not value.endswith(","):  # "a, b" is one list
+            position += not pending
+            pending = ""
+        before = token
+    program = shellparse.basename(argv[0]).lower()
+    targets = set()
+    if program in _POWERSHELL_FIRST_ARGUMENT_WRITERS:
+        targets.add("path")
+        if "path" not in named:
+            targets.add("0")
+    if program in _POWERSHELL_SECOND_ARGUMENT_WRITERS:
+        targets.add("destination")
+        if "destination" not in named:
+            targets.add("0" if "path" in named else "1")
+    return not targets.isdisjoint(roles)
+
+
+def _profile_finding(command: str, policy: policy_module.Policy) -> Finding:
+    return Finding(
+        rule_id=policy_module.FS_SECRET_WRITE,
+        verdict=policy.rule_verdict(policy_module.FS_SECRET_WRITE),
+        reason_code=REASON_DENY_SECRET_PATH,
+        message="Writes to the PowerShell profile, which runs in every new session",
+        action=command[:MAX_TOKEN_CHARS],
+    )
+
+
 def _command_findings(
     command: str,
     dialect: str,
@@ -2573,6 +2663,8 @@ def _command_findings(
         parsed, command, ctx=ctx, reporoot=reporoot
     )
     findings.extend(path_findings)
+    if dialect == "powershell" and _writes_powershell_profile(parsed):
+        findings.append(_profile_finding(command, ctx.policy))
     limitations.extend(warnings)
     if not invocations and not path_findings:
         evidence.setdefault("scope", "no_guarded_action")
@@ -2711,6 +2803,9 @@ def _added_findings(
         if finding.verdict != ALLOW
     ]
     limitations: list[str] = []
+    if "NESTING_DEPTH_EXCEEDED" in scoped.unknown_reasons:
+        findings.append(_parse_finding(["NESTING_DEPTH_EXCEEDED"], command))
+        limitations.append("NESTING_DEPTH_EXCEEDED")
     effects: dict[str, sequence.Effects] = {}
     invocations = gitop.resolve_invocations(scoped)
     if [_identity(item) for item in invocations] == [

@@ -26,7 +26,7 @@ Without installing (source checkout):
 
 ```bash
 cd safegit
-python -m safegit doctor          # works with PYTHONPATH or an editable install
+PYTHONPATH=src python -m safegit doctor
 ```
 
 Verify:
@@ -40,6 +40,10 @@ safegit selftest
 `doctor` reports the Python version, the git executable, the resolved policy
 (including whether it is the built-in default), the approval store path, the
 detected hook wiring, and the built-in rule self-test.
+
+Both commands also name the install source, for example `commit 0123456789ab`. Compare
+that, not the version number, when you need to know which build is active. `doctor`
+checks the wiring it can read; it does not prove that the host really calls the hook.
 
 ## Create a policy
 
@@ -70,7 +74,9 @@ What the installer does:
 * reads `.claude/settings.json` if present and merges a `PreToolUse` entry
   without touching any other key;
 * writes a one-time backup `settings.json.safegit-backup`;
-* is idempotent: running it twice does not add a second hook;
+* is idempotent: running it twice does not add a second hook. Running it from
+  another Python installation points the existing hook at that one and keeps the
+  pinned policy;
 * builds the hook command from the absolute interpreter path plus
   `-P -m safegit` (on Python 3.11+), and pins `--policy <path>` (or
   `--profile default`) and `--approval-store <path>`;
@@ -174,9 +180,19 @@ Requirements and limits:
 
 ## Uninstall
 
+There is no uninstall command. Remove the wiring first: a hook that is left behind
+cannot start any more and then blocks every tool call.
+
+1. Claude Code: delete the `PreToolUse` entry whose command contains
+   `safegit hook claude` from `.claude/settings.json`.
+2. OpenCode: delete `.opencode/plugins/safegit.js`.
+3. git: delete the block between the `safegit pre-commit` markers in
+   `.git/hooks/pre-commit`.
+
+Then remove the package:
+
 ```bash
-safegit install claude --dir . --write      # remove the hook entry manually
-python -m pip uninstall safegit
+pipx uninstall safegit                      # or: python -m pip uninstall safegit
 rm -rf .safegit                             # local policy and audit log (optional)
 ```
 
