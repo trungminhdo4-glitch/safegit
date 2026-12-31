@@ -2545,6 +2545,61 @@ def evaluate(
         return _evaluate(tool_name, tool_args, ctx=ctx, non_interactive=non_interactive)
 
 
+# "$PROFILE" is a file only in PowerShell; in other shells it is a variable like any other.
+_POWERSHELL_PROFILE = re.compile(
+    r"""(?ix) (?: \d? >>? )?
+    (?: \$ (?: \{ (?: global: )? profile \} | (?: global: )? profile ) (?: \. \w+ )?
+      | (?: .* [/\\] )? (?: windows )? powershell [/\\] profile\.ps1 )"""
+)
+_POWERSHELL_FIRST_ARGUMENT_WRITERS = frozenset(
+    "add-content ac set-content sc clear-content clc out-file tee-object tee new-item ni "
+    "remove-item ri rm del erase rename-item rni ren move-item mi mv move".split()
+)
+_POWERSHELL_SECOND_ARGUMENT_WRITERS = frozenset(
+    "copy-item copy cp cpi move-item mi mv move".split()
+)
+_POWERSHELL_TARGET = re.compile(r"(?i)-(?:path|literalpath|filepath|destination|pspath|lp)")
+_POWERSHELL_SWITCH = re.compile(
+    r"(?i)-(?:force|append|noclobber|nonewline|recurse|passthru|verbose|whatif|confirm)"
+)
+
+
+def _writes_powershell_profile(parsed: shellparse.ParseResult) -> bool:
+    return any(_command_writes_profile(list(item.argv)) for item in parsed.commands)
+
+
+def _command_writes_profile(argv: list[str]) -> bool:
+    program = shellparse.basename(argv[0]).lower()
+    first = program in _POWERSHELL_FIRST_ARGUMENT_WRITERS
+    second = program in _POWERSHELL_SECOND_ARGUMENT_WRITERS
+    position = 0
+    for index, token in enumerate(argv[1:], start=1):
+        before = argv[index - 1]
+        is_value = before.startswith("-") and not _POWERSHELL_SWITCH.fullmatch(before)
+        if _POWERSHELL_PROFILE.fullmatch(token):
+            if token.lstrip("0123456789").startswith(">") or before.endswith(">"):
+                return True
+            if is_value:
+                names_target = _POWERSHELL_TARGET.fullmatch(before) is not None
+                if names_target and (first or (second and before.lower() == "-destination")):
+                    return True
+            elif (first and position == 0) or (second and position == 1):
+                return True
+        if not token.startswith("-") and not is_value:
+            position += 1
+    return False
+
+
+def _profile_finding(command: str, policy: policy_module.Policy) -> Finding:
+    return Finding(
+        rule_id=policy_module.FS_SECRET_WRITE,
+        verdict=policy.rule_verdict(policy_module.FS_SECRET_WRITE),
+        reason_code=REASON_DENY_SECRET_PATH,
+        message="Writes to the PowerShell profile, which runs in every new session",
+        action=command[:MAX_TOKEN_CHARS],
+    )
+
+
 def _command_findings(
     command: str,
     dialect: str,
@@ -2573,6 +2628,8 @@ def _command_findings(
         parsed, command, ctx=ctx, reporoot=reporoot
     )
     findings.extend(path_findings)
+    if dialect == "powershell" and _writes_powershell_profile(parsed):
+        findings.append(_profile_finding(command, ctx.policy))
     limitations.extend(warnings)
     if not invocations and not path_findings:
         evidence.setdefault("scope", "no_guarded_action")

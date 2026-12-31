@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -357,7 +358,9 @@ class InstallerTests(CliHarness):
         self.install()
         (hook,) = self.hooks(settings)
         self.assertEqual(hook["command"], mine["command"])
-        self.assertEqual(self.doctor(), "PASS")
+        for missing, expected in ((False, "PASS"), (True, "WARN")):
+            with mock.patch.object(cli, "_program_is_missing", return_value=missing):
+                self.assertEqual(self.doctor(), expected)
 
 
 if __name__ == "__main__":

@@ -92,6 +92,11 @@ class DoctorHookTests(CliHarness):
             "bash -c '%s' || echo 'x'" % GUARD,
             "bash -c '%s'; echo 'x'" % GUARD,
             "python\n-m safegit hook claude",
+            "python -V -m safegit hook claude",
+            "python -c 0 -m safegit hook claude",
+            "python -h -m safegit hook claude",
+            "PYTHON=/x/python -m safegit hook claude",
+            "EXEC " + GUARD,
         ):
             with self.subTest(command=command):
                 status, detail = self.status(command)
@@ -108,19 +113,68 @@ class DoctorHookTests(CliHarness):
             "PYTHONUTF8='1' " + GUARD,
             "python3 -m safegit hook claude",
             "uv run python -m safegit hook claude",
+            "py -3 -m safegit hook claude",
+            "python -X utf8 -I -m safegit hook claude",
             "safegit hook claude",
             "safegit.exe hook claude",
             "$HOME/.local/bin/safegit hook claude",
             '"$HOME/my tools/safegit" hook claude',
         ):
             with self.subTest(command=command):
-                self.assertEqual(self.status(command), ("PASS", mock.ANY))
+                with mock.patch.object(cli, "_program_is_missing", return_value=False):
+                    self.assertEqual(self.status(command), ("PASS", mock.ANY))
 
     def test_a_missing_python_is_reported(self) -> None:
         gone = (pathlib.Path(self.root) / "gone" / "python").as_posix()
         status, detail = self.status('"%s" -m safegit hook claude' % gone)
         self.assertEqual(status, "WARN")
         self.assertIn("does not exist", detail)
+
+    def test_a_program_that_cannot_be_found_is_reported(self) -> None:
+        for command in (
+            "python3.99 -m safegit hook claude",
+            "nowhere/safegit hook claude",
+            "$CLAUDE_PROJECT_DIR/nowhere/python -m safegit hook claude",
+        ):
+            with self.subTest(command=command):
+                status, detail = self.status(command)
+                self.assertEqual(status, "WARN")
+                self.assertIn("does not exist", detail)
+        status, detail = self.status("C:/\x1b[31m/python -m safegit hook claude")
+        self.assertNotIn("\x1b", detail)
+
+    def test_a_call_that_only_prints_help_is_reported(self) -> None:
+        for option in ("-h", "--help"):
+            self.assertEqual(self.status(GUARD + " " + option)[0], "WARN")
+
+    @unittest.skipUnless(os.name == "nt", "Windows paths")
+    def test_a_backslash_path_to_the_script_is_reported(self) -> None:
+        script = pathlib.Path(self.root) / "safegit.exe"
+        script.write_bytes(b"")
+        status, detail = self.status("%s hook claude" % script)
+        self.assertEqual(status, "WARN")
+        self.assertIn("backslash", detail)
+        self.assertEqual(self.status('"%s" hook claude' % script)[0], "PASS")
+
+    def test_settings_that_keep_the_hook_from_blocking_are_reported(self) -> None:
+        for extra in ({"async": True}, {"if": "Bash(git push *)"}, {"type": "prompt"}):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.status(GUARD, **extra)[0], "WARN")
+        self.assertEqual(self.status(GUARD, **{"async": False})[0], "PASS")
+        local = pathlib.Path(self.root) / ".claude" / "settings.local.json"
+        local.write_text('{"disableAllHooks": true}', encoding="utf-8")
+        self.assertEqual(self.status(GUARD)[0], "WARN")
+        local.write_text("[" * 100000, encoding="utf-8")
+        self.assertEqual(self.status(GUARD)[0], "PASS")
+        local.with_name("settings.json").write_text("[" * 100000, encoding="utf-8")
+        self.assertEqual(self.run_cli(["doctor", "--cwd", self.root, "--json"])[0], 0)
+
+    def test_following_the_advice_repairs_the_hook(self) -> None:
+        for command in (GUARD + " || true", "echo safegit hook claude"):
+            with self.subTest(command=command):
+                self.assertIn("remove this hook", self.status(command)[1])
+                (pathlib.Path(self.root) / ".claude" / "settings.json").write_text("{}")
+                self.test_an_installed_hook_passes()
 
     def test_a_matcher_without_bash_is_reported(self) -> None:
         for matcher in ("Write", "Write|Edit", "Bas", "(", "bash"):
@@ -233,6 +287,14 @@ class PowerShellTests(CliHarness):
             "Set-Content $PROFILE.CurrentUserAllHosts x",
             "Add-Content ~/Documents/PowerShell/Microsoft.PowerShell_profile.ps1 x",
             "Set-Content C:/Users/x/Documents/WindowsPowerShell/profile.ps1 x",
+            'Set-Content -Force -Value x -Path "$PROFILE"',
+            "Add-Content ${PROFILE} x",
+            "Add-Content $global:PROFILE x",
+            "echo x | Out-File -Append $PROFILE",
+            "Copy-Item a.ps1 $PROFILE -Force",
+            "Move-Item $PROFILE old.ps1",
+            "echo x > $PROFILE",
+            "if ($true) { Set-Content $PROFILE x }",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.code(command), 2)
@@ -242,9 +304,27 @@ class PowerShellTests(CliHarness):
             "Add-Content $file x",
             'powershell -c "git status"',
             'powershell -c "echo a > b.txt"',
+            "$profiles = 1; Set-Content a.txt 1",
+            "Set-Content a.txt $profileName",
+            "Set-Content scripts/load-profile.ps1 x",
+            "Set-Content -Path a.txt -Value $PROFILE",
+            "Copy-Item $PROFILE ./backup.ps1",
+            "Get-Content $PROFILE > copy.txt",
+            "./profile.ps1",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.code(command), 0)
+        for command in (
+            "cargo build --profile $PROFILE",
+            "aws s3 ls --profile $PROFILE",
+            "echo $PROFILE_NAME > a.txt",
+            'cp app "dist/$PROFILE/app"',
+            'mkdir -p "target/$PROFILE"',
+            "touch tests/user_profile.ps1",
+            "echo 'Edit $PROFILE by hand' >> README.md",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.code(command, "Bash"), 0)
 
 
 if __name__ == "__main__":

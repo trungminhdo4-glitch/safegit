@@ -33,12 +33,15 @@ Found by using the published 0.1.0 package as an outside user.
 * PowerShell reads typographic quotes like plain ones, so `git reset “--hard”` pasted
   from a document ran unseen. SafeGit reads them the same way now.
 * Writing to a Windows PowerShell profile (`Add-Content $PROFILE ...`) was allowed although
-  the README lists shell profiles as guarded. Reading it stays allowed.
+  the README lists shell profiles as guarded. `$PROFILE` counts only in PowerShell, where
+  it is a file; `cargo build --profile $PROFILE` in bash is not affected.
 * `safegit doctor` reported PASS for Claude hooks that cannot block: a command that only
   mentions SafeGit (`echo ...`), goes on after it (`... || true`, `| cat`) or hides it
   (`! ...`, `$(...)`), a Python that no longer exists, a matcher without `Bash`,
-  `disableAllHooks`, and a timeout shorter than SafeGit's own budget. It now reports PASS
-  only for command forms it can vouch for and warns otherwise. `|| exit 2` is fine.
+  `disableAllHooks`, `async`, `if`, `--help`, a program that is not on `PATH`, and a
+  timeout shorter than SafeGit's own budget. It now reports PASS
+  only for command forms it can vouch for and warns otherwise. `|| exit 2` is fine. `doctor` does
+  not start the hook, so a Python without SafeGit still passes.
 * `safegit version` and `safegit doctor` show where the running code came from, with the
   commit of a git install. Builds between two releases share one version number, so the
   number alone did not tell which rules were active. Other installs say that the commit
